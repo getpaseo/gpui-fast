@@ -968,6 +968,40 @@ mod list {
         }
     }
 
+    /// A row appended past the rows shown, with nothing else changed, keeps
+    /// the layer: the frame composites it, builds no row and holds the rows
+    /// it held. (When the view holding the list renders again for the
+    /// append, the changed count repaints the layer instead; the rows it
+    /// shows are rendered again by that render either way.)
+    #[crate::test]
+    fn appending_a_row_out_of_view_keeps_the_layer(cx: &mut TestAppContext) {
+        if !crate::fast::layers::COMPILED {
+            return;
+        }
+        let state = ListState::new(1000, ListAlignment::Top, px(0.)).measure_all();
+        let (handle, log) = page(cx, state);
+        let window: AnyWindowHandle = handle.into();
+        promote(cx, window);
+        wheel(cx, window, -20.);
+        assert_eq!(decision(cx, window), Some(Decision::Composite));
+        let held = held_rows(cx, window);
+        rendered(&log);
+
+        let frame = with_window(cx, window, |window, _| window.fast_layers.frame);
+        handle
+            .update(cx, |page, _, _| page.state.splice(1000..1000, 1))
+            .unwrap();
+        if with_window(cx, window, |window, _| window.fast_layers.frame) == frame {
+            draw(cx, window);
+        }
+        assert_eq!(decision(cx, window), Some(Decision::Composite));
+        assert_eq!(rendered(&log), BTreeSet::new(), "no row is built");
+        assert_eq!(held_rows(cx, window), held);
+
+        wheel(cx, window, -20.);
+        assert_eq!(decision(cx, window), Some(Decision::Composite));
+    }
+
     #[crate::test]
     fn list_matches_layers_off_with_varying_heights(cx: &mut TestAppContext) {
         if !crate::fast::layers::COMPILED {
