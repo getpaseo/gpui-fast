@@ -39,6 +39,7 @@ thread_local! {
 
 /// The atlas of the windows drawing on `devices`' device.
 pub(crate) fn atlas(devices: &DirectXRendererDevices) -> Arc<DirectXAtlas> {
+    super::dynamic_textures::init(&devices.device, &devices.device_context);
     ATLASES.with(|atlases| {
         let mut atlases = atlases.borrow_mut();
         atlases.retain(|entry| entry.atlas.strong_count() > 0);
@@ -87,8 +88,17 @@ pub(crate) fn recover_atlas(atlas: &Arc<DirectXAtlas>, devices: &DirectXRenderer
 pub(crate) fn shaders(
     device: &ID3D11Device,
     module: ShaderModule,
-    build: impl FnOnce() -> Result<(ID3D11VertexShader, ID3D11PixelShader)>,
 ) -> Result<(ID3D11VertexShader, ID3D11PixelShader)> {
+    let build = || -> Result<_> {
+        use crate::directx_renderer::shader_resources::{RawShaderBytes, ShaderTarget};
+        let raw_shader = RawShaderBytes::new(module, ShaderTarget::Vertex)?;
+        let mut vertex = None;
+        unsafe { device.CreateVertexShader(raw_shader.as_bytes(), None, Some(&mut vertex))? };
+        let raw_shader = RawShaderBytes::new(module, ShaderTarget::Fragment)?;
+        let mut fragment = None;
+        unsafe { device.CreatePixelShader(raw_shader.as_bytes(), None, Some(&mut fragment))? };
+        Ok((vertex.unwrap(), fragment.unwrap()))
+    };
     SHADERS.with(|shaders| {
         let mut shaders = shaders.borrow_mut();
         if let Some(entry) = shaders

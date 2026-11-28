@@ -13,7 +13,7 @@ use std::{fmt, rc::Rc, time::Duration};
 use gpui::{
     App, AtlasTextureId, AtlasTextureKind, AtlasTile, Background, BenchAppContext, Bounds,
     BoxShadow, Context, Corners, DevicePixels, Hsla, IntoElement, Path, PathBuilder, Pixels,
-    Render, Scene, SharedString, Styled, TextAlign, TextRun, TileId, TransformationMatrix,
+    Render, Scene, SharedString, Styled, TextAlign, TextRun, TileId,
     UnderlineStyle, Window, canvas, fill, hsla, point,
     private::rand::{Rng as _, SeedableRng as _, rngs::StdRng},
     px, size,
@@ -285,15 +285,17 @@ fn glyph_tile(index: usize) -> AtlasTile {
 
 fn build_scene(scene: &mut Scene, rectangles: &[Rectangle]) {
     scene.clear();
-    let content_mask = gpui::ClipMask {
-        bounds: Bounds::new(point(px(0.), px(0.)), size(px(1_024.), px(1_024.))).scale(1.),
-    };
+    let fast_content_mask = gpui::ClipMask::new(
+        Bounds::new(point(px(0.), px(0.)), size(px(1_024.), px(1_024.))).scale(1.),
+    );
+    let content_mask = fast_content_mask;
+    let fast_transform_index = 0;
     for (index, rectangle) in rectangles.iter().enumerate() {
         let bounds = rectangle.bounds.scale(1.);
         match &rectangle.kind {
             Kind::Quad => scene.insert_primitive(gpui::Quad {
                 order: 0,
-                border_style: Default::default(),
+                border_style_and_transform: fast_transform_index,
                 bounds,
                 content_mask,
                 background: rectangle.background,
@@ -311,11 +313,11 @@ fn build_scene(scene: &mut Scene, rectangles: &[Rectangle]) {
                 element_bounds: bounds,
                 element_corner_radii: Corners::all(gpui::ScaledPixels(4.)),
                 inset: 0,
-                pad: 0,
+                transform_index: fast_transform_index,
             }),
             Kind::Underline => scene.insert_primitive(gpui::Underline {
                 order: 0,
-                pad: 0,
+                transform_index: fast_transform_index,
                 bounds,
                 content_mask,
                 color: rectangle.color,
@@ -335,12 +337,11 @@ fn build_scene(scene: &mut Scene, rectangles: &[Rectangle]) {
                         + point(glyph_size * (glyph as f32 * 0.6), gpui::ScaledPixels(0.));
                     scene.insert_primitive(gpui::MonochromeSprite {
                         order: 0,
-                        pad: 0,
+                        transform_index: fast_transform_index,
                         tile: glyph_tile(index + glyph),
                         bounds: Bounds::new(origin, size(glyph_size * 0.6, glyph_size)),
                         content_mask,
                         color: rectangle.color,
-                        transformation: TransformationMatrix::unit(),
                     });
                 }
             }

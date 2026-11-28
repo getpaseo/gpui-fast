@@ -90,8 +90,20 @@ impl<'a> PathTargets<'a> {
 /// when a graphics debugger is capturing and upstream's labeled loop should
 /// run instead; that loop cannot draw layer tiles, so a scene compositing
 /// them is drawn here regardless.
+pub(crate) fn begin(renderer: &mut DirectXRenderer, scene: &Scene) -> Result<()> {
+    crate::fast::instance_buffers::begin_frame(renderer)?;
+    crate::fast::layers::raster::rasterize_tiles(renderer, scene)?;
+    crate::fast::path_textures::prepare(renderer, scene)
+}
+
+/// Binds the scene's transform table, then draws its batches; false leaves them to upstream.
 pub(crate) fn draw_batches(renderer: &mut DirectXRenderer, scene: &Scene) -> Result<bool> {
     let devices = renderer.devices.as_ref().context("devices missing")?;
+    crate::fast::transforms::Buffers::bind(
+        &renderer.globals.fast_transforms,
+        &devices.device_context,
+        &scene.transforms,
+    )?;
     let capturing = devices
         .annotation
         .as_ref()
@@ -316,7 +328,7 @@ pub(crate) fn draw_scene_masked(
                     continue;
                 };
                 let pipeline = &pipelines.poly_sprites;
-                let blend_state = destination_in.then_some(&pipelines.destination_in_blend);
+                let blend_state = destination_in.then_some(&pipelines.fast_destination_in_blend);
                 draw.instances_blended(
                     pipeline,
                     blend_state,
@@ -446,8 +458,7 @@ fn rasterize_paths(
             st_position: v.st_position,
             color: path.color,
             bounds,
-            rounded_bounds: path.content_mask.rounded_bounds,
-            corner_radii: path.content_mask.corner_radii,
+            fast_clip: super::path_textures::RoundedClip::of(&path.content_mask),
         }));
     }
     crate::fast::path_textures::move_vertices(vertices, targets.region);
@@ -489,7 +500,7 @@ fn composite_paths(
     if last_path.order == first_path.order {
         sprites.extend(paths.iter().map(|path| PathSprite {
             bounds: path.clipped_bounds(),
-            region: Default::default(),
+            fast_region: Default::default(),
         }));
     } else {
         let mut bounds = first_path.clipped_bounds();
@@ -498,7 +509,7 @@ fn composite_paths(
         }
         sprites.push(PathSprite {
             bounds,
-            region: Default::default(),
+            fast_region: Default::default(),
         });
     }
     crate::fast::path_textures::set_sprite_regions(sprites, targets.region);

@@ -1,11 +1,10 @@
-use crate::fast::pass_state::PassState;
 use crate::{CompositorGpuHint, DeviceErrorState, WgpuAtlas, WgpuContext};
 use anyhow::{Context as _, Result};
 use bytemuck::{Pod, Zeroable};
 use collections::FxHashMap;
 use gpui::{
-    AtlasTextureId, Background, Bounds, Corners, DevicePixels, GpuSpecs, Path, Point,
-    PrimitiveBatch, ScaledPixels, Scene, Size, get_gamma_correction_ratios,
+    AtlasTextureId, Background, Bounds, DevicePixels, GpuSpecs, Path, Point, PrimitiveBatch,
+    ScaledPixels, Scene, Size, get_gamma_correction_ratios,
 };
 use log::warn;
 #[cfg(not(target_family = "wasm"))]
@@ -58,67 +57,15 @@ fn least_common_multiple(left: u64, right: u64) -> u64 {
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
-pub(crate) struct GlobalParams {
-    pub(crate) viewport_size: [f32; 2],
-    pub(crate) premultiplied_alpha: u32,
-    pub(crate) pad: u32,
-}
-
-/// Entries the transform table's storage buffer holds; a frame with more
-/// draws the rest untransformed.
-pub(crate) const TRANSFORM_CAPACITY: u64 = 16384;
-/// A `TransformationMatrix` in the shader: a 2x2 matrix then a translation.
-pub(crate) const TRANSFORM_SIZE: u64 = 24;
-/// A colour filter in the shader: twenty floats, four rows of five.
-pub(crate) const FILTER_SIZE: u64 = 80;
-/// Where the colour filters start in the transform buffer, after the matrices.
-pub(crate) const FILTER_OFFSET: u64 = TRANSFORM_CAPACITY * TRANSFORM_SIZE;
-
-pub(crate) fn create_transform_buffer(device: &wgpu::Device) -> wgpu::Buffer {
-    device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("transform_buffer"),
-        size: TRANSFORM_CAPACITY * (TRANSFORM_SIZE + FILTER_SIZE),
-        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    })
-}
-
-/// The globals bind group's entries: the globals at `globals_offset`, the
-/// gamma parameters, and the transform table when the backend has one.
-pub(crate) fn globals_entries<'a>(
-    globals: (&'a wgpu::Buffer, u64, u64),
-    gamma: (&'a wgpu::Buffer, u64, u64),
-    transforms: Option<&'a wgpu::Buffer>,
-) -> Vec<wgpu::BindGroupEntry<'a>> {
-    let range = |(buffer, offset, size): (&'a wgpu::Buffer, u64, u64)| {
-        wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-            buffer,
-            offset,
-            size: NonZeroU64::new(size),
-        })
-    };
-    let mut entries = vec![
-        wgpu::BindGroupEntry {
-            binding: 0,
-            resource: range(globals),
-        },
-        wgpu::BindGroupEntry {
-            binding: 1,
-            resource: range(gamma),
-        },
-    ];
-    if let Some(buffer) = transforms {
-        entries.push(wgpu::BindGroupEntry {
-            binding: 2,
-            resource: buffer.as_entire_binding(),
-        });
-    }
-    entries
+struct GlobalParams {
+    viewport_size: [f32; 2],
+    premultiplied_alpha: u32,
+    pad: u32,
 }
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
-pub(crate) struct PodBounds {
+struct PodBounds {
     origin: [f32; 2],
     size: [f32; 2],
 }
@@ -134,37 +81,34 @@ impl From<Bounds<ScaledPixels>> for PodBounds {
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
-pub(crate) struct SurfaceParams {
-    pub(crate) bounds: PodBounds,
-    pub(crate) content_mask: PodBounds,
+struct SurfaceParams {
+    bounds: PodBounds,
+    content_mask: PodBounds,
 }
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
-pub(crate) struct GammaParams {
-    pub(crate) gamma_ratios: [f32; 4],
-    pub(crate) grayscale_enhanced_contrast: f32,
-    pub(crate) subpixel_enhanced_contrast: f32,
-    pub(crate) is_bgr: u32,
-    pub(crate) _pad: u32,
+struct GammaParams {
+    gamma_ratios: [f32; 4],
+    grayscale_enhanced_contrast: f32,
+    subpixel_enhanced_contrast: f32,
+    is_bgr: u32,
+    _pad: u32,
 }
 
 #[derive(Clone, Debug)]
 #[repr(C)]
-pub(crate) struct PathSprite {
-    pub(crate) bounds: Bounds<ScaledPixels>,
-    pub(crate) region: Bounds<ScaledPixels>,
+struct PathSprite {
+    bounds: Bounds<ScaledPixels>,
 }
 
 #[derive(Clone, Debug)]
 #[repr(C)]
-pub(crate) struct PathRasterizationVertex {
-    pub(crate) xy_position: Point<ScaledPixels>,
-    pub(crate) st_position: Point<f32>,
-    pub(crate) color: Background,
-    pub(crate) bounds: Bounds<ScaledPixels>,
-    pub(crate) rounded_bounds: Bounds<ScaledPixels>,
-    pub(crate) corner_radii: Corners<ScaledPixels>,
+struct PathRasterizationVertex {
+    xy_position: Point<ScaledPixels>,
+    st_position: Point<f32>,
+    color: Background,
+    bounds: Bounds<ScaledPixels>,
 }
 
 pub struct WgpuSurfaceConfig {
@@ -179,23 +123,17 @@ pub struct WgpuSurfaceConfig {
     pub preferred_present_mode: Option<wgpu::PresentMode>,
 }
 
-pub(crate) struct WgpuPipelines {
-    pub(crate) quads: wgpu::RenderPipeline,
-    pub(crate) shadows: wgpu::RenderPipeline,
-    pub(crate) path_rasterization: wgpu::RenderPipeline,
-    pub(crate) paths: wgpu::RenderPipeline,
-    pub(crate) underlines: wgpu::RenderPipeline,
-    pub(crate) mono_sprites: wgpu::RenderPipeline,
-    pub(crate) subpixel_sprites: Option<wgpu::RenderPipeline>,
-    pub(crate) poly_sprites: wgpu::RenderPipeline,
-    /// Draws the sprites of [`gpui::BlendMode::DestinationIn`] groups, which
-    /// scale what is beneath them by their alpha.
-    pub(crate) poly_sprites_destination_in: wgpu::RenderPipeline,
+struct WgpuPipelines {
+    quads: wgpu::RenderPipeline,
+    shadows: wgpu::RenderPipeline,
+    path_rasterization: wgpu::RenderPipeline,
+    paths: wgpu::RenderPipeline,
+    underlines: wgpu::RenderPipeline,
+    mono_sprites: wgpu::RenderPipeline,
+    subpixel_sprites: Option<wgpu::RenderPipeline>,
+    poly_sprites: wgpu::RenderPipeline,
     #[allow(dead_code)]
     surfaces: wgpu::RenderPipeline,
-    /// Paints a [`gpui::ExternalTexture`] (a single RGBA/BGRA texture) using
-    /// `vs_surface` + `fs_surface_rgba`.
-    pub(crate) surfaces_rgba: wgpu::RenderPipeline,
 }
 
 /// One frame allocation of instance data, ready to bind.
@@ -218,24 +156,17 @@ struct InstanceBindings {
     polychrome_sprites: InstanceBinding,
 }
 
-pub(crate) struct WgpuBindGroupLayouts {
-    pub(crate) fast_rounded_clip: crate::fast::rounded_clip::Bindings,
-    pub(crate) globals: wgpu::BindGroupLayout,
-    pub(crate) instances: wgpu::BindGroupLayout,
-    pub(crate) texture: wgpu::BindGroupLayout,
-    /// Bound as every texture bind group's backdrop when no blended sprite
-    /// reads one.
-    pub(crate) dummy_backdrop: wgpu::TextureView,
+struct WgpuBindGroupLayouts {
+    globals: wgpu::BindGroupLayout,
+    instances: wgpu::BindGroupLayout,
+    texture: wgpu::BindGroupLayout,
     surfaces: wgpu::BindGroupLayout,
-    /// Params-only layout for the RGBA surface pipeline (the texture binds
-    /// through the shared `texture` layout at group 2).
-    pub(crate) surface_rgba: wgpu::BindGroupLayout,
 }
 
 /// Shared GPU context reference, used to coordinate device recovery across multiple windows.
 pub type GpuContext = Rc<RefCell<Option<WgpuContext>>>;
 
-pub(crate) enum InstanceData {
+enum InstanceData {
     Storage(wgpu::Buffer),
     // WebGL2 has no storage buffers. A uint texture keeps the records available to both shader
     // stages while preserving integer and floating-point bit patterns exactly.
@@ -248,23 +179,21 @@ pub(crate) enum InstanceData {
 }
 
 /// GPU resources that must be dropped together during device recovery.
-pub(crate) struct WgpuResources {
-    pub(crate) device: Arc<wgpu::Device>,
-    pub(crate) queue: Arc<wgpu::Queue>,
-    pub(crate) pipelines: WgpuPipelines,
-    pub(crate) bind_group_layouts: WgpuBindGroupLayouts,
-    pub(crate) atlas_sampler: wgpu::Sampler,
+struct WgpuResources {
+    device: Arc<wgpu::Device>,
+    queue: Arc<wgpu::Queue>,
+    pipelines: WgpuPipelines,
+    bind_group_layouts: WgpuBindGroupLayouts,
+    atlas_sampler: wgpu::Sampler,
     atlas_texture_bind_groups: FxHashMap<AtlasTextureId, CachedTextureBindGroup>,
-    pub(crate) globals_buffer: wgpu::Buffer,
-    /// The frame's transform table; absent on the backend without storage buffers.
-    pub(crate) transform_buffer: Option<wgpu::Buffer>,
-    pub(crate) globals_bind_group: wgpu::BindGroup,
-    pub(crate) path_globals_bind_group: wgpu::BindGroup,
-    pub(crate) instance_data: InstanceData,
-    pub(crate) path_intermediate_texture: Option<wgpu::Texture>,
-    pub(crate) path_intermediate_view: Option<wgpu::TextureView>,
-    pub(crate) path_msaa_texture: Option<wgpu::Texture>,
-    pub(crate) path_msaa_view: Option<wgpu::TextureView>,
+    globals_buffer: wgpu::Buffer,
+    globals_bind_group: wgpu::BindGroup,
+    path_globals_bind_group: wgpu::BindGroup,
+    instance_data: InstanceData,
+    path_intermediate_texture: Option<wgpu::Texture>,
+    path_intermediate_view: Option<wgpu::TextureView>,
+    path_msaa_texture: Option<wgpu::Texture>,
+    path_msaa_view: Option<wgpu::TextureView>,
 }
 
 struct CachedTextureBindGroup {
@@ -273,7 +202,7 @@ struct CachedTextureBindGroup {
 }
 
 impl WgpuResources {
-    pub(crate) fn invalidate_intermediate_textures(&mut self) {
+    fn invalidate_intermediate_textures(&mut self) {
         self.path_intermediate_texture = None;
         self.path_intermediate_view = None;
         self.path_msaa_texture = None;
@@ -281,25 +210,21 @@ impl WgpuResources {
     }
 }
 
-pub(crate) struct WgpuRendererCore {
-    pub(crate) fast_dynamic_textures: crate::fast::dynamic_textures::TextureStore,
-    pub(crate) resources: WgpuResources,
-    pub(crate) atlas: Arc<WgpuAtlas>,
-    pub(crate) path_globals_offset: u64,
-    pub(crate) gamma_offset: u64,
-    pub(crate) instance_data_capacity: u64,
+struct WgpuRendererCore {
+    resources: WgpuResources,
+    atlas: Arc<WgpuAtlas>,
+    path_globals_offset: u64,
+    gamma_offset: u64,
+    instance_data_capacity: u64,
     max_instance_data_size: u64,
-    pub(crate) instance_data_alignment: u64,
-    pub(crate) uses_webgl_instance_data: bool,
-    pub(crate) rendering_params: RenderingParameters,
+    instance_data_alignment: u64,
+    uses_webgl_instance_data: bool,
+    rendering_params: RenderingParameters,
     is_bgr: bool,
     dual_source_blending: bool,
     adapter_info: wgpu::AdapterInfo,
-    pub(crate) target_format: wgpu::TextureFormat,
+    target_format: wgpu::TextureFormat,
     max_texture_size: u32,
-    pub(crate) fast_frame: crate::fast::frame::FrameState,
-    pub(crate) instance_shrink: crate::fast::buffer_shrink::Shrink,
-    pub(crate) fast_path_textures: crate::fast::path_textures::PathTextures,
 }
 
 /// GPU resources of a windowed renderer. A surface is only ever configured against the
@@ -321,17 +246,17 @@ enum RendererState {
 pub struct WgpuRenderer {
     /// Shared GPU context for device recovery coordination (unused on WASM).
     #[allow(dead_code)]
-    pub(crate) context: Option<GpuContext>,
+    context: Option<GpuContext>,
     /// Compositor GPU hint for adapter selection (unused on WASM).
     #[allow(dead_code)]
-    pub(crate) compositor_gpu: Option<CompositorGpuHint>,
+    compositor_gpu: Option<CompositorGpuHint>,
     state: RendererState,
     surface_config: wgpu::SurfaceConfiguration,
-    pub(crate) atlas: Arc<WgpuAtlas>,
+    atlas: Arc<WgpuAtlas>,
     transparent_alpha_mode: wgpu::CompositeAlphaMode,
     opaque_alpha_mode: wgpu::CompositeAlphaMode,
     max_texture_size: u32,
-    pub(crate) is_bgr: bool,
+    is_bgr: bool,
     failed_frame_count: u32,
     device_errors: Arc<DeviceErrorState>,
     observed_error_generation: u64,
@@ -376,31 +301,6 @@ impl WgpuRenderer {
         let window_handle = window
             .window_handle()
             .map_err(|e| anyhow::anyhow!("Failed to get window handle: {e}"))?;
-
-        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-        let first_context = gpu_context.borrow().is_none();
-        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-        if first_context
-            && let Some((context, surface)) = crate::fast::adapter::select_named(
-                window,
-                window_handle.as_raw(),
-                &config,
-                compositor_gpu,
-            )
-        {
-            let mut ctx_ref = gpu_context.borrow_mut();
-            let context = ctx_ref.insert(context);
-            let atlas = Arc::new(WgpuAtlas::from_context(context));
-            return Self::new_internal(
-                Some(Rc::clone(&gpu_context)),
-                context,
-                surface,
-                config,
-                true,
-                compositor_gpu,
-                atlas,
-            );
-        }
 
         let target = wgpu::SurfaceTargetUnsafe::RawHandle {
             // Fall back to the display handle already provided via InstanceDescriptor::display.
@@ -561,9 +461,7 @@ impl WgpuRenderer {
         }
 
         let surface_config = wgpu::SurfaceConfiguration {
-            // Copied from when a blended sprite needs a backdrop.
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                | (surface_caps.usages & wgpu::TextureUsages::COPY_SRC),
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format: surface_format,
             color_space: wgpu::SurfaceColorSpace::Auto,
             width: clamped_width.max(1),
@@ -580,7 +478,7 @@ impl WgpuRenderer {
         Ok((surface_config, transparent_alpha_mode, opaque_alpha_mode))
     }
 
-    pub(crate) fn new_internal(
+    fn new_internal(
         gpu_context: Option<GpuContext>,
         context: &WgpuContext,
         surface: wgpu::Surface<'static>,
@@ -622,50 +520,40 @@ impl WgpuRenderer {
 }
 
 impl WgpuRendererCore {
-    pub(crate) fn create_bind_group_layouts(
+    fn create_bind_group_layouts(
         device: &wgpu::Device,
         uses_webgl_instance_data: bool,
     ) -> WgpuBindGroupLayouts {
-        let mut globals_entries = vec![
-            wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: NonZeroU64::new(std::mem::size_of::<GlobalParams>() as u64),
-                },
-                count: None,
-            },
-            wgpu::BindGroupLayoutEntry {
-                binding: 1,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: NonZeroU64::new(std::mem::size_of::<GammaParams>() as u64),
-                },
-                count: None,
-            },
-        ];
-        if !uses_webgl_instance_data {
-            globals_entries.push(wgpu::BindGroupLayoutEntry {
-                binding: 2,
-                visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Storage { read_only: true },
-                    has_dynamic_offset: false,
-                    min_binding_size: NonZeroU64::new(
-                        TRANSFORM_CAPACITY * (TRANSFORM_SIZE + FILTER_SIZE),
-                    ),
-                },
-                count: None,
+        let globals =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("globals_layout"),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: false,
+                            min_binding_size: NonZeroU64::new(
+                                std::mem::size_of::<GlobalParams>() as u64
+                            ),
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: false,
+                            min_binding_size: NonZeroU64::new(
+                                std::mem::size_of::<GammaParams>() as u64
+                            ),
+                        },
+                        count: None,
+                    },
+                ],
             });
-        }
-        let globals = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("globals_layout"),
-            entries: &globals_entries,
-        });
 
         let instance_data_entry = wgpu::BindGroupLayoutEntry {
             binding: 0,
@@ -710,35 +598,8 @@ impl WgpuRendererCore {
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
                 },
-                // What a blended sprite is combined with: a copy of the target.
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
             ],
         });
-        let dummy_backdrop = device
-            .create_texture(&wgpu::TextureDescriptor {
-                label: Some("dummy_backdrop"),
-                size: wgpu::Extent3d {
-                    width: 1,
-                    height: 1,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Rgba8Unorm,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING,
-                view_formats: &[],
-            })
-            .create_view(&wgpu::TextureViewDescriptor::default());
 
         let surfaces = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("surfaces_layout"),
@@ -784,32 +645,15 @@ impl WgpuRendererCore {
             ],
         });
 
-        let surface_rgba = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("surface_rgba_layout"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: NonZeroU64::new(std::mem::size_of::<SurfaceParams>() as u64),
-                },
-                count: None,
-            }],
-        });
-
         WgpuBindGroupLayouts {
-            dummy_backdrop,
-            fast_rounded_clip: crate::fast::rounded_clip::Bindings::new(device),
             globals,
             instances,
             texture,
             surfaces,
-            surface_rgba,
         }
     }
 
-    pub(crate) fn create_instance_texture(
+    fn create_instance_texture(
         device: &wgpu::Device,
         requested_capacity: u64,
         max_texture_dimension: u32,
@@ -847,7 +691,7 @@ impl WgpuRendererCore {
         )
     }
 
-    pub(crate) fn create_pipelines(
+    fn create_pipelines(
         device: &wgpu::Device,
         layouts: &WgpuBindGroupLayouts,
         surface_format: wgpu::TextureFormat,
@@ -886,13 +730,13 @@ impl WgpuRendererCore {
         };
         let shader_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("gpui_shaders"),
-            source: crate::fast::rounded_clip::shader_source(shader_source),
+            source: wgpu::ShaderSource::Wgsl(shader_source.into()),
         });
 
         let subpixel_shader_module = if dual_source_blending {
             Some(device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("gpui_subpixel_shaders"),
-                source: crate::fast::rounded_clip::shader_source(SUBPIXEL_SHADERS),
+                source: wgpu::ShaderSource::Wgsl(SUBPIXEL_SHADERS.into()),
             }))
         } else {
             None
@@ -923,7 +767,6 @@ impl WgpuRendererCore {
                                module: &wgpu::ShaderModule| {
             let mut bind_group_layouts = vec![Some(globals_layout), Some(data_layout)];
             bind_group_layouts.extend(texture_layout.map(Some));
-            crate::fast::rounded_clip::pipeline_layouts(&mut bind_group_layouts, layouts);
             let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some(&format!("{name}_layout")),
                 bind_group_layouts: &bind_group_layouts,
@@ -1098,31 +941,6 @@ impl WgpuRendererCore {
             &shader_module,
         );
 
-        let scale_by_alpha = wgpu::BlendComponent {
-            src_factor: wgpu::BlendFactor::Zero,
-            dst_factor: wgpu::BlendFactor::SrcAlpha,
-            operation: wgpu::BlendOperation::Add,
-        };
-        let poly_sprites_destination_in = create_pipeline(
-            "poly_sprites_destination_in",
-            "vs_poly_sprite",
-            "fs_poly_sprite",
-            &layouts.globals,
-            &layouts.instances,
-            Some(&layouts.texture),
-            wgpu::PrimitiveTopology::TriangleStrip,
-            &[Some(wgpu::ColorTargetState {
-                format: surface_format,
-                blend: Some(wgpu::BlendState {
-                    color: scale_by_alpha,
-                    alpha: scale_by_alpha,
-                }),
-                write_mask: wgpu::ColorWrites::ALL,
-            })],
-            1,
-            &shader_module,
-        );
-
         let surfaces = create_pipeline(
             "surfaces",
             "vs_surface",
@@ -1136,26 +954,6 @@ impl WgpuRendererCore {
             &shader_module,
         );
 
-        // WebKit's ARGB buffers are premultiplied (and XRGB buffers are opaque,
-        // so the blend is a no-op for them), matching GPUI's own premultiplied
-        // target convention.
-        let surfaces_rgba = create_pipeline(
-            "surfaces_rgba",
-            "vs_surface",
-            "fs_surface_rgba",
-            &layouts.globals,
-            &layouts.surface_rgba,
-            Some(&layouts.texture),
-            wgpu::PrimitiveTopology::TriangleStrip,
-            &[Some(wgpu::ColorTargetState {
-                format: surface_format,
-                blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
-                write_mask: wgpu::ColorWrites::ALL,
-            })],
-            1,
-            &shader_module,
-        );
-
         WgpuPipelines {
             quads,
             shadows,
@@ -1165,13 +963,11 @@ impl WgpuRendererCore {
             mono_sprites,
             subpixel_sprites,
             poly_sprites,
-            poly_sprites_destination_in,
             surfaces,
-            surfaces_rgba,
         }
     }
 
-    pub(crate) fn create_path_intermediate(
+    fn create_path_intermediate(
         device: &wgpu::Device,
         format: wgpu::TextureFormat,
         width: u32,
@@ -1195,7 +991,7 @@ impl WgpuRendererCore {
         (texture, view)
     }
 
-    pub(crate) fn create_msaa_if_needed(
+    fn create_msaa_if_needed(
         device: &wgpu::Device,
         format: wgpu::TextureFormat,
         width: u32,
@@ -1216,8 +1012,7 @@ impl WgpuRendererCore {
             sample_count,
             dimension: wgpu::TextureDimension::D2,
             format,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                | crate::fast::path_textures::msaa_usage(),
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             view_formats: &[],
         });
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
@@ -1251,7 +1046,6 @@ impl WgpuRenderer {
         let Some(core) = self.core_mut() else {
             return;
         };
-        crate::fast::layers::TileCache::clear(&mut core.fast_frame.layers);
         let resources = &mut core.resources;
 
         // Wait for any in-flight GPU work to complete before destroying textures
@@ -1302,7 +1096,6 @@ impl WgpuRenderer {
         let Some(core) = self.core_mut() else {
             return;
         };
-        crate::fast::layers::TileCache::clear(&mut core.fast_frame.layers);
         let resources = &mut core.resources;
         resources.pipelines = WgpuRendererCore::create_pipelines(
             &resources.device,
@@ -1329,38 +1122,6 @@ impl WgpuRenderer {
 
     pub fn sprite_atlas(&self) -> &Arc<WgpuAtlas> {
         &self.atlas
-    }
-
-    /// The device the renderer draws with, to create external textures (the
-    /// synthetic verification path, and dma-buf imports) on the same device
-    /// the paint path samples. `None` once GPU resources have been released.
-    pub fn device(&self) -> Option<&wgpu::Device> {
-        Some(&self.core()?.resources.device)
-    }
-
-    /// The queue the renderer submits with. `None` once GPU resources have
-    /// been released.
-    pub fn queue(&self) -> Option<&wgpu::Queue> {
-        Some(&self.core()?.resources.queue)
-    }
-
-    /// The format the renderer presents in. External textures uploaded with
-    /// [`crate::external_texture_from_rgba`] are sampled against this target;
-    /// see its docs for why the texture is non-sRGB.
-    pub fn surface_format(&self) -> wgpu::TextureFormat {
-        self.surface_config.format
-    }
-
-    /// What this adapter can import from dma-bufs, if anything (Linux). The
-    /// nested compositor builds its `linux-dmabuf` feedback from this list, so
-    /// it must be exact: every advertised (fourcc, modifier) pair is one
-    /// [`import_dmabuf`](crate::dmabuf::import) accepts.
-    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-    pub fn dmabuf_capabilities(&self) -> Option<gpui::DmaBufCapabilities> {
-        let context = self.context.as_ref()?;
-        let context = context.borrow();
-        let context = context.as_ref()?;
-        crate::dmabuf::capabilities(&context.adapter)
     }
 
     pub fn supports_dual_source_blending(&self) -> bool {
@@ -1419,7 +1180,6 @@ impl WgpuRenderer {
             } else if self.failed_frame_count > 5 {
                 core.resources.invalidate_intermediate_textures();
                 self.atlas.clear();
-                crate::fast::layers::TileCache::clear(&mut core.fast_frame.layers);
                 self.needs_redraw = true;
                 self.failed_frame_count = 0;
                 return false;
@@ -1474,69 +1234,10 @@ impl WgpuRenderer {
         core.resources.queue.present(frame);
         true
     }
-
-    /// Renders `scene` into an offscreen texture and reads it back as RGBA.
-    ///
-    /// The window's own renderer does the drawing because the scene references
-    /// its atlas (glyphs, images); a separate renderer would miss them.
-    #[cfg(all(not(target_family = "wasm"), any(test, feature = "test-support")))]
-    pub fn render_to_image(&mut self, scene: &Scene) -> anyhow::Result<image::RgbaImage> {
-        let size = Size {
-            width: DevicePixels(self.surface_config.width as i32),
-            height: DevicePixels(self.surface_config.height as i32),
-        };
-        anyhow::ensure!(
-            size.width.0 > 0 && size.height.0 > 0,
-            "invalid render target size: {size:?}"
-        );
-        let premultiplied_alpha =
-            self.surface_config.alpha_mode == wgpu::CompositeAlphaMode::PreMultiplied;
-        let (device, target_format) = {
-            let core = self
-                .core()
-                .ok_or_else(|| anyhow::anyhow!("the renderer was released"))?;
-            (core.resources.device.clone(), core.target_format)
-        };
-        let texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("render_to_image_target"),
-            size: wgpu::Extent3d {
-                width: size.width.0 as u32,
-                height: size.height.0 as u32,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: target_format,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-            view_formats: &[],
-        });
-        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let core = self
-            .core_mut()
-            .ok_or_else(|| anyhow::anyhow!("the renderer was released"))?;
-        core.render_frame(
-            scene,
-            &view,
-            size,
-            premultiplied_alpha,
-            wgpu::Color::TRANSPARENT,
-        )?;
-        let image = read_texture_to_image(core, &texture)?;
-        // Capturing touches per-frame caches (fast_frame.layers); repaint the
-        // next on-screen frame.
-        self.needs_redraw = true;
-        Ok(image)
-    }
 }
 
 impl WgpuRendererCore {
-    /// What the effect groups have cost this renderer so far.
-    pub fn effect_stats(&self) -> gpui::EffectStats {
-        self.fast_frame.layers.effect_stats()
-    }
-
-    pub(crate) fn new(
+    fn new(
         context: &WgpuContext,
         atlas: Arc<WgpuAtlas>,
         target_format: wgpu::TextureFormat,
@@ -1614,22 +1315,50 @@ impl WgpuRendererCore {
                 device.limits().min_storage_buffer_offset_alignment as u64,
             )
         };
-        let transform_buffer =
-            (!uses_webgl_instance_data).then(|| create_transform_buffer(&device));
-        let globals_bind_group = |label: &str, offset: u64| {
-            device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some(label),
-                layout: &bind_group_layouts.globals,
-                entries: &globals_entries(
-                    (&globals_buffer, offset, globals_size),
-                    (&globals_buffer, gamma_offset, gamma_size),
-                    transform_buffer.as_ref(),
-                ),
-            })
-        };
-        let path_globals_bind_group =
-            globals_bind_group("path_globals_bind_group", path_globals_offset);
-        let globals_bind_group = globals_bind_group("globals_bind_group", 0);
+        let globals_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("globals_bind_group"),
+            layout: &bind_group_layouts.globals,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: &globals_buffer,
+                        offset: 0,
+                        size: NonZeroU64::new(globals_size),
+                    }),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: &globals_buffer,
+                        offset: gamma_offset,
+                        size: NonZeroU64::new(gamma_size),
+                    }),
+                },
+            ],
+        });
+        let path_globals_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("path_globals_bind_group"),
+            layout: &bind_group_layouts.globals,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: &globals_buffer,
+                        offset: path_globals_offset,
+                        size: NonZeroU64::new(globals_size),
+                    }),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: &globals_buffer,
+                        offset: gamma_offset,
+                        size: NonZeroU64::new(gamma_size),
+                    }),
+                },
+            ],
+        });
         let max_texture_size = device.limits().max_texture_dimension_2d;
 
         Self {
@@ -1641,7 +1370,6 @@ impl WgpuRendererCore {
                 atlas_sampler,
                 atlas_texture_bind_groups: FxHashMap::default(),
                 globals_buffer,
-                transform_buffer,
                 globals_bind_group,
                 path_globals_bind_group,
                 instance_data,
@@ -1660,23 +1388,13 @@ impl WgpuRendererCore {
             rendering_params,
             is_bgr: false,
             dual_source_blending,
-            adapter_info: {
-                let info = context.adapter.get_info();
-                crate::fast::path_textures::note_adapter(&info);
-                info
-            },
+            adapter_info: context.adapter.get_info(),
             target_format,
             max_texture_size,
-            fast_frame: crate::fast::frame::FrameState::default(),
-            instance_shrink: Default::default(),
-            fast_path_textures: Default::default(),
-            fast_dynamic_textures: crate::fast::dynamic_textures::TextureStore::clone(
-                &context.fast_dynamic_textures,
-            ),
         }
     }
 
-    pub(crate) fn resources(&self) -> &WgpuResources {
+    fn resources(&self) -> &WgpuResources {
         &self.resources
     }
 
@@ -1686,7 +1404,7 @@ impl WgpuRendererCore {
 
     /// Path rendering goes through an intermediate texture that must match the frame
     /// target's dimensions, so the textures are keyed by size and rebuilt on mismatch.
-    pub(crate) fn ensure_intermediate_textures(&mut self, size: Size<DevicePixels>) {
+    fn ensure_intermediate_textures(&mut self, size: Size<DevicePixels>) {
         let width = size.width.0 as u32;
         let height = size.height.0 as u32;
         if self
@@ -1720,7 +1438,7 @@ impl WgpuRendererCore {
         resources.path_msaa_view = path_msaa_view;
     }
 
-    pub(crate) fn render_frame(
+    fn render_frame(
         &mut self,
         scene: &Scene,
         target_view: &wgpu::TextureView,
@@ -1740,7 +1458,7 @@ impl WgpuRendererCore {
         );
 
         self.atlas.before_frame();
-        self.prepare_path_textures(scene, size);
+        self.ensure_intermediate_textures(size);
 
         let gamma_params = GammaParams {
             gamma_ratios: self.rendering_params.gamma_ratios,
@@ -1754,22 +1472,25 @@ impl WgpuRendererCore {
             premultiplied_alpha: premultiplied_alpha as u32,
             pad: 0,
         };
-        let path_globals = crate::fast::path_textures::path_globals(
-            self,
-            GlobalParams {
-                premultiplied_alpha: 0,
-                ..globals
-            },
+        let path_globals = GlobalParams {
+            premultiplied_alpha: 0,
+            ..globals
+        };
+        self.resources.queue.write_buffer(
+            &self.resources.globals_buffer,
+            0,
+            bytemuck::bytes_of(&globals),
         );
-        crate::fast::globals::write_globals(self, &globals, &path_globals, &gamma_params);
-        if let Some(buffer) = &self.resources.transform_buffer {
-            crate::fast::globals::write_transforms(
-                &mut self.fast_frame.transforms,
-                &self.resources.queue,
-                buffer,
-                &scene.transforms,
-            );
-        }
+        self.resources.queue.write_buffer(
+            &self.resources.globals_buffer,
+            self.path_globals_offset,
+            bytemuck::bytes_of(&path_globals),
+        );
+        self.resources.queue.write_buffer(
+            &self.resources.globals_buffer,
+            self.gamma_offset,
+            bytemuck::bytes_of(&gamma_params),
+        );
 
         self.record_frame(scene, target_view, clear_color)
             .inspect_err(|_| {
@@ -1784,18 +1505,6 @@ impl WgpuRendererCore {
         frame_view: &wgpu::TextureView,
         clear_color: wgpu::Color,
     ) -> Result<wgpu::SubmissionIndex> {
-        if let Some(submission) =
-            crate::fast::frame::record_frame(self, scene, frame_view, clear_color)?
-        {
-            return Ok(submission);
-        }
-        self.fast_frame.external_textures.prepare(
-            &self.resources.device,
-            &self.resources.queue,
-            &self.resources.bind_group_layouts,
-            &self.resources.atlas_sampler,
-            &scene.external_textures,
-        );
         let mut instance_offset = 0;
         let instance_bindings = self
             .write_instances(scene, &mut instance_offset)
@@ -1927,17 +1636,6 @@ impl WgpuRendererCore {
                     // Surfaces are macOS-only for video playback and are not
                     // implemented by the WGPU renderer.
                     PrimitiveBatch::Surfaces(_surfaces) => {}
-                    PrimitiveBatch::ExternalTextures(range) => {
-                        let resources = &self.resources;
-                        self.fast_frame.external_textures.draw(
-                            &mut pass,
-                            &mut PassState::default(),
-                            &resources.pipelines,
-                            &resources.globals_bind_group,
-                            &scene.external_textures,
-                            range,
-                        );
-                    }
                 }
             }
         }
@@ -2008,12 +1706,6 @@ impl WgpuRendererCore {
                         binding: 1,
                         resource: wgpu::BindingResource::Sampler(&resources.atlas_sampler),
                     },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::TextureView(
-                            &resources.bind_group_layouts.dummy_backdrop,
-                        ),
-                    },
                 ],
             })
     }
@@ -2075,7 +1767,6 @@ impl WgpuRendererCore {
             return;
         }
         pass.set_pipeline(pipeline);
-        crate::fast::rounded_clip::bind_unmasked(pass, self.resources());
         pass.set_bind_group(0, &self.resources().globals_bind_group, &[]);
         pass.set_bind_group(1, &instances.bind_group, &[]);
         pass.draw(
@@ -2102,7 +1793,6 @@ impl WgpuRendererCore {
             return Ok(());
         };
         pass.set_pipeline(pipeline);
-        crate::fast::rounded_clip::bind_unmasked(pass, resources);
         pass.set_bind_group(0, &resources.globals_bind_group, &[]);
         pass.set_bind_group(1, &sprite_instances.bind_group, &[]);
         pass.set_bind_group(2, &texture.bind_group, &[]);
@@ -2136,7 +1826,6 @@ impl WgpuRendererCore {
                 .iter()
                 .map(|p| PathSprite {
                     bounds: p.clipped_bounds(),
-                    region: Default::default(),
                 })
                 .collect()
         } else {
@@ -2144,10 +1833,7 @@ impl WgpuRendererCore {
             for path in paths.iter().skip(1) {
                 bounds = bounds.union(&path.clipped_bounds());
             }
-            vec![PathSprite {
-                bounds,
-                region: Default::default(),
-            }]
+            vec![PathSprite { bounds }]
         };
 
         let Some(path_intermediate_view) = self.resources().path_intermediate_view.clone() else {
@@ -2161,7 +1847,6 @@ impl WgpuRendererCore {
         );
         let resources = self.resources();
         pass.set_pipeline(&resources.pipelines.paths);
-        crate::fast::rounded_clip::bind_unmasked(pass, resources);
         pass.set_bind_group(0, &resources.globals_bind_group, &[]);
         pass.set_bind_group(1, &instances.bind_group, &[]);
         pass.set_bind_group(2, &texture, &[]);
@@ -2186,8 +1871,6 @@ impl WgpuRendererCore {
                 st_position: v.st_position,
                 color: path.color,
                 bounds,
-                rounded_bounds: path.content_mask.rounded_bounds,
-                corner_radii: path.content_mask.corner_radii,
             }));
         }
 
@@ -2229,7 +1912,6 @@ impl WgpuRendererCore {
             });
 
             pass.set_pipeline(&resources.pipelines.path_rasterization);
-            crate::fast::rounded_clip::bind_unmasked(&mut pass, resources);
             pass.set_bind_group(0, &resources.path_globals_bind_group, &[]);
             pass.set_bind_group(1, &vertex_binding.bind_group, &[]);
             // The path rasterization shader loads records by vertex index
@@ -2318,7 +2000,7 @@ impl WgpuRendererCore {
         })
     }
 
-    pub(crate) fn write_instance_texture(resources: &WgpuResources, offset: u64, data: &[u8]) {
+    fn write_instance_texture(resources: &WgpuResources, offset: u64, data: &[u8]) {
         let InstanceData::Texture {
             texture,
             width,
@@ -2403,7 +2085,7 @@ impl WgpuRendererCore {
         }
     }
 
-    pub(crate) fn grow_instance_data(&mut self, required: u64) -> Result<()> {
+    fn grow_instance_data(&mut self, required: u64) -> Result<()> {
         let capacity = (self.instance_data_capacity * 2)
             .max(required.next_power_of_two())
             .min(self.max_instance_data_size);
@@ -2656,7 +2338,7 @@ impl HeadlessRenderTarget {
 ))]
 pub struct WgpuHeadlessRenderer {
     context: WgpuContext,
-    pub(crate) core: WgpuRendererCore,
+    core: WgpuRendererCore,
     render_target: Option<HeadlessRenderTarget>,
     observed_error_generation: u64,
 }
@@ -2761,123 +2443,113 @@ impl WgpuHeadlessRenderer {
     /// Copies the current render target back to the CPU. Dimensions come from the
     /// target texture itself, so the copy can never disagree with what was rendered.
     fn read_image(&mut self) -> anyhow::Result<image::RgbaImage> {
-        self.check_gpu_errors()?;
         let target = self
             .render_target
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("Headless render target was not created"))?;
-        read_texture_to_image(&self.core, &target.texture)
-    }
-}
-
-/// Copies a rendered texture back to the CPU as RGBA, swapping BGRA rows when
-/// the target format needs it. Shared by headless rendering and
-/// `WgpuRenderer::render_to_image`.
-#[cfg(all(
-    not(target_family = "wasm"),
-    any(test, feature = "bench-support", feature = "test-support")
-))]
-fn read_texture_to_image(
-    core: &WgpuRendererCore,
-    texture: &wgpu::Texture,
-) -> anyhow::Result<image::RgbaImage> {
-    let width = texture.width();
-    let height = texture.height();
-    let bytes_per_row = width
-        .checked_mul(4)
-        .ok_or_else(|| anyhow::anyhow!("Readback row size overflowed"))?;
-    let padded_bytes_per_row = bytes_per_row
-        .checked_next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
-        .ok_or_else(|| anyhow::anyhow!("Readback padded row size overflowed"))?;
-    let buffer_size = u64::from(padded_bytes_per_row)
-        .checked_mul(u64::from(height))
-        .ok_or_else(|| anyhow::anyhow!("Readback buffer size overflowed"))?;
-    anyhow::ensure!(
-        buffer_size <= core.resources.device.limits().max_buffer_size,
-        "Readback buffer size {buffer_size} exceeds maximum buffer size {}",
-        core.resources.device.limits().max_buffer_size
-    );
-    let readback_buffer = core
-        .resources
-        .device
-        .create_buffer(&wgpu::BufferDescriptor {
-            label: Some("readback_buffer"),
-            size: buffer_size,
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
-    let mut encoder =
-        core.resources
+        let width = target.texture.width();
+        let height = target.texture.height();
+        let bytes_per_row = width
+            .checked_mul(4)
+            .ok_or_else(|| anyhow::anyhow!("Headless render target row size overflowed"))?;
+        let padded_bytes_per_row = bytes_per_row
+            .checked_next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
+            .ok_or_else(|| anyhow::anyhow!("Headless padded row size overflowed"))?;
+        let buffer_size = u64::from(padded_bytes_per_row)
+            .checked_mul(u64::from(height))
+            .ok_or_else(|| anyhow::anyhow!("Headless readback buffer size overflowed"))?;
+        anyhow::ensure!(
+            buffer_size <= self.core.resources.device.limits().max_buffer_size,
+            "Headless readback buffer size {buffer_size} exceeds maximum buffer size {}",
+            self.core.resources.device.limits().max_buffer_size
+        );
+        let readback_buffer = self
+            .core
+            .resources
             .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("readback_encoder"),
+            .create_buffer(&wgpu::BufferDescriptor {
+                label: Some("headless_readback_buffer"),
+                size: buffer_size,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
             });
-    encoder.copy_texture_to_buffer(
-        wgpu::TexelCopyTextureInfo {
-            texture,
-            mip_level: 0,
-            origin: wgpu::Origin3d::ZERO,
-            aspect: wgpu::TextureAspect::All,
-        },
-        wgpu::TexelCopyBufferInfo {
-            buffer: &readback_buffer,
-            layout: wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(padded_bytes_per_row),
-                rows_per_image: Some(height),
+        let mut encoder =
+            self.core
+                .resources
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("headless_readback_encoder"),
+                });
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &target.texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
             },
-        },
-        wgpu::Extent3d {
-            width,
-            height,
-            depth_or_array_layers: 1,
-        },
-    );
-    let submission = core
-        .resources
-        .queue
-        .submit(std::iter::once(encoder.finish()));
-    let (sender, receiver) = std::sync::mpsc::channel();
-    readback_buffer
-        .slice(..)
-        .map_async(wgpu::MapMode::Read, move |result| {
-            if sender.send(result).is_err() {
-                log::error!("Readback receiver was dropped before mapping completed");
-            }
-        });
-    core.resources
-        .device
-        .poll(wgpu::PollType::Wait {
-            submission_index: Some(submission),
-            timeout: Some(std::time::Duration::from_secs(30)),
-        })
-        .map_err(|error| anyhow::anyhow!("Failed to wait for rendering: {error}"))?;
-    receiver
-        .recv_timeout(std::time::Duration::from_secs(30))
-        .map_err(|error| anyhow::anyhow!("Failed to receive mapping result: {error}"))?
-        .map_err(|error| anyhow::anyhow!("Failed to map readback buffer: {error}"))?;
+            wgpu::TexelCopyBufferInfo {
+                buffer: &readback_buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded_bytes_per_row),
+                    rows_per_image: Some(height),
+                },
+            },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+        let submission = self
+            .core
+            .resources
+            .queue
+            .submit(std::iter::once(encoder.finish()));
+        let (sender, receiver) = std::sync::mpsc::channel();
+        readback_buffer
+            .slice(..)
+            .map_async(wgpu::MapMode::Read, move |result| {
+                if sender.send(result).is_err() {
+                    log::error!("Headless readback receiver was dropped before mapping completed");
+                }
+            });
+        self.core
+            .resources
+            .device
+            .poll(wgpu::PollType::Wait {
+                submission_index: Some(submission),
+                timeout: Some(std::time::Duration::from_secs(30)),
+            })
+            .map_err(|error| anyhow::anyhow!("Failed to wait for headless rendering: {error}"))?;
+        receiver
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .map_err(|error| anyhow::anyhow!("Failed to receive headless mapping result: {error}"))?
+            .map_err(|error| anyhow::anyhow!("Failed to map headless readback buffer: {error}"))?;
+        self.check_gpu_errors()?;
 
-    let mapped_data = readback_buffer.slice(..).get_mapped_range()?;
-    let pixel_capacity = usize::try_from(u64::from(bytes_per_row) * u64::from(height))
-        .map_err(|_| anyhow::anyhow!("Image size exceeds addressable memory"))?;
-    let mut pixels = Vec::with_capacity(pixel_capacity);
-    for row in mapped_data
-        .chunks_exact(padded_bytes_per_row as usize)
-        .take(height as usize)
-    {
-        pixels.extend_from_slice(&row[..bytes_per_row as usize]);
-    }
-    drop(mapped_data);
-    readback_buffer.unmap();
-
-    if core.target_format == wgpu::TextureFormat::Bgra8Unorm {
-        for pixel in pixels.chunks_exact_mut(4) {
-            pixel.swap(0, 2);
+        let mapped_data = readback_buffer.slice(..).get_mapped_range()?;
+        let pixel_capacity = usize::try_from(u64::from(bytes_per_row) * u64::from(height))
+            .map_err(|_| anyhow::anyhow!("Headless image size exceeds addressable memory"))?;
+        let mut pixels = Vec::with_capacity(pixel_capacity);
+        for row in mapped_data
+            .chunks_exact(padded_bytes_per_row as usize)
+            .take(height as usize)
+        {
+            pixels.extend_from_slice(&row[..bytes_per_row as usize]);
         }
-    }
+        drop(mapped_data);
+        readback_buffer.unmap();
 
-    image::RgbaImage::from_raw(width, height, pixels)
-        .ok_or_else(|| anyhow::anyhow!("Failed to create image from pixel data"))
+        if self.core.target_format == wgpu::TextureFormat::Bgra8Unorm {
+            for pixel in pixels.chunks_exact_mut(4) {
+                pixel.swap(0, 2);
+            }
+        }
+
+        image::RgbaImage::from_raw(width, height, pixels)
+            .ok_or_else(|| anyhow::anyhow!("Failed to create image from headless pixel data"))
+    }
 }
 
 #[cfg(all(
@@ -2908,7 +2580,7 @@ fn instance_range(range: Range<usize>) -> Range<u32> {
 }
 
 #[cfg(not(target_family = "wasm"))]
-pub(crate) fn create_surface(
+fn create_surface(
     instance: &wgpu::Instance,
     raw_window_handle: raw_window_handle::RawWindowHandle,
 ) -> anyhow::Result<wgpu::Surface<'static>> {
@@ -2923,15 +2595,15 @@ pub(crate) fn create_surface(
     }
 }
 
-pub(crate) struct RenderingParameters {
-    pub(crate) path_sample_count: u32,
-    pub(crate) gamma_ratios: [f32; 4],
-    pub(crate) grayscale_enhanced_contrast: f32,
-    pub(crate) subpixel_enhanced_contrast: f32,
+struct RenderingParameters {
+    path_sample_count: u32,
+    gamma_ratios: [f32; 4],
+    grayscale_enhanced_contrast: f32,
+    subpixel_enhanced_contrast: f32,
 }
 
 impl RenderingParameters {
-    pub(crate) fn new(adapter: &wgpu::Adapter, surface_format: wgpu::TextureFormat) -> Self {
+    fn new(adapter: &wgpu::Adapter, surface_format: wgpu::TextureFormat) -> Self {
         use std::env;
 
         let format_features = adapter.get_texture_format_features(surface_format);
@@ -2972,7 +2644,7 @@ impl RenderingParameters {
 mod tests {
     use super::*;
     use gpui::{
-        BorderStyle, ColorSpace, ClipMask, Corners, Edges, Hsla, MonochromeSprite,
+        BorderStyle, ColorSpace, ContentMask, Corners, Edges, Hsla, MonochromeSprite,
         PolychromeSprite, Quad, Shadow, Size, SubpixelSprite, Underline, linear_color_stop,
         linear_gradient,
     };
@@ -3001,12 +2673,9 @@ mod tests {
         };
         Quad {
             order: 0,
-            border_style_and_transform: Quad::pack_border_style(
-                BorderStyle::Solid,
-                gpui::TransformIndex::IDENTITY,
-            ),
+            border_style: BorderStyle::Solid,
             bounds,
-            content_mask: ClipMask::new(bounds),
+            content_mask: ContentMask { bounds },
             background: color.into(),
             border_color: color,
             corner_radii: Corners::default(),
@@ -3158,103 +2827,23 @@ mod tests {
             .expect("shader should validate");
     }
 
-    /// A quad and a path that fill a rounded content mask: inside the square
-    /// but outside a rounded corner is the background, the edges are drawn.
-    #[cfg(not(target_family = "wasm"))]
-    #[test]
-    fn rounded_content_masks_clip_quads_and_paths() -> anyhow::Result<()> {
-        use gpui::{DevicePixels, Path, PlatformHeadlessRenderer, Scene, point, px, rgba, size};
-
-        let Ok(mut renderer) = WgpuHeadlessRenderer::new() else {
-            eprintln!("skipped: no wgpu adapter");
-            return Ok(());
-        };
-        let square = Bounds {
-            origin: point(ScaledPixels(8.), ScaledPixels(8.)),
-            size: size(ScaledPixels(48.), ScaledPixels(48.)),
-        };
-        let mask = ClipMask {
-            bounds: square,
-            rounded_bounds: square,
-            corner_radii: Corners::all(ScaledPixels(16.)),
-        };
-        let everything = Bounds {
-            origin: Point::default(),
-            size: size(ScaledPixels(64.), ScaledPixels(64.)),
-        };
-        let background = Quad {
-            bounds: everything,
-            content_mask: ClipMask::new(everything),
-            background: Hsla::from(rgba(0xffffffff)).into(),
-            ..Default::default()
-        };
-        let red = Hsla::from(rgba(0xff0000ff));
-
-        let mut quad_scene = Scene::default();
-        quad_scene.insert_primitive(background.clone());
-        quad_scene.insert_primitive(Quad {
-            bounds: square,
-            content_mask: mask,
-            background: red.into(),
-            ..Default::default()
-        });
-        quad_scene.finish();
-
-        let mut path = Path::new(point(px(8.), px(8.)));
-        path.line_to(point(px(56.), px(8.)));
-        path.line_to(point(px(56.), px(56.)));
-        path.line_to(point(px(8.), px(56.)));
-        path.line_to(point(px(8.), px(8.)));
-        path.content_mask = ClipMask {
-            bounds: square.map(|value| px(value.0)),
-            rounded_bounds: square.map(|value| px(value.0)),
-            corner_radii: Corners::all(px(16.)),
-        };
-        path.color = red.into();
-        let mut path_scene = Scene::default();
-        path_scene.insert_primitive(background);
-        path_scene.insert_primitive(path.scale(1.));
-        path_scene.finish();
-
-        for scene in [&quad_scene, &path_scene] {
-            let image =
-                renderer.render_scene_to_image(scene, size(DevicePixels(64), DevicePixels(64)))?;
-            let near = |x: u32, y: u32, expected: [u8; 4]| {
-                let actual = image.get_pixel(x, y).0;
-                assert!(
-                    actual.iter().zip(expected).all(|(a, e)| a.abs_diff(e) <= 3),
-                    "pixel ({x}, {y}) was {actual:?}, expected {expected:?}"
-                );
-            };
-            near(10, 10, [255, 255, 255, 255]);
-            near(53, 53, [255, 255, 255, 255]);
-            for (x, y) in [(32, 32), (32, 9), (9, 32), (54, 32), (32, 54)] {
-                near(x, y, [255, 0, 0, 255]);
-            }
-        }
-        Ok(())
-    }
-
     #[test]
     fn webgl_record_sizes_match_shader_word_strides() {
-        assert_eq!(std::mem::size_of::<Quad>(), 48 * 4);
-        assert_eq!(std::mem::size_of::<Shadow>(), 36 * 4);
-        assert_eq!(std::mem::size_of::<PathRasterizationVertex>(), 34 * 4);
-        assert_eq!(std::mem::size_of::<PathSprite>(), 8 * 4);
-        assert_eq!(std::mem::size_of::<Underline>(), 24 * 4);
-        assert_eq!(std::mem::size_of::<MonochromeSprite>(), 30 * 4);
-        assert_eq!(std::mem::size_of::<SubpixelSprite>(), 30 * 4);
-        assert_eq!(std::mem::size_of::<PolychromeSprite>(), 32 * 4);
+        assert_eq!(std::mem::size_of::<Quad>(), 40 * 4);
+        assert_eq!(std::mem::size_of::<Shadow>(), 28 * 4);
+        assert_eq!(std::mem::size_of::<PathRasterizationVertex>(), 26 * 4);
+        assert_eq!(std::mem::size_of::<PathSprite>(), 4 * 4);
+        assert_eq!(std::mem::size_of::<Underline>(), 16 * 4);
+        assert_eq!(std::mem::size_of::<MonochromeSprite>(), 28 * 4);
+        assert_eq!(std::mem::size_of::<SubpixelSprite>(), 28 * 4);
+        assert_eq!(std::mem::size_of::<PolychromeSprite>(), 24 * 4);
     }
 
     #[test]
     fn webgl_quad_layout_matches_fixed_decoder() {
         let quad = Quad {
             order: 41,
-            border_style_and_transform: gpui::Quad::pack_border_style(
-                BorderStyle::Dashed,
-                gpui::TransformIndex::IDENTITY,
-            ),
+            border_style: BorderStyle::Dashed,
             bounds: Bounds {
                 origin: Point {
                     x: 1.0.into(),
@@ -3265,7 +2854,7 @@ mod tests {
                     height: 4.0.into(),
                 },
             },
-            content_mask: ClipMask {
+            content_mask: ContentMask {
                 bounds: Bounds {
                     origin: Point {
                         x: 5.0.into(),
@@ -3275,22 +2864,6 @@ mod tests {
                         width: 7.0.into(),
                         height: 8.0.into(),
                     },
-                },
-                rounded_bounds: Bounds {
-                    origin: Point {
-                        x: 34.0.into(),
-                        y: 35.0.into(),
-                    },
-                    size: Size {
-                        width: 36.0.into(),
-                        height: 37.0.into(),
-                    },
-                },
-                corner_radii: Corners {
-                    top_left: 38.0.into(),
-                    top_right: 39.0.into(),
-                    bottom_right: 40.0.into(),
-                    bottom_left: 41.0.into(),
                 },
             },
             background: linear_gradient(
@@ -3350,14 +2923,6 @@ mod tests {
                 6.0_f32.to_bits(),
                 7.0_f32.to_bits(),
                 8.0_f32.to_bits(),
-                34.0_f32.to_bits(),
-                35.0_f32.to_bits(),
-                36.0_f32.to_bits(),
-                37.0_f32.to_bits(),
-                38.0_f32.to_bits(),
-                39.0_f32.to_bits(),
-                40.0_f32.to_bits(),
-                41.0_f32.to_bits(),
                 1,
                 1,
                 0,

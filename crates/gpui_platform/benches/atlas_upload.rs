@@ -7,7 +7,7 @@ use gpui::{
     AtlasKey, AtlasTextureId, AtlasTextureKind, AtlasTile, BenchMeasurement, Bounds, ClipMask,
     Corners, DevicePixels, Hsla, ImageId, MonochromeSprite, PaddedBool32, PlatformAtlas,
     PlatformHeadlessRenderer, Point, PolychromeSprite, RenderImageParams, RenderSvgParams,
-    ScaledPixels, Scene, SharedString, Size, TransformationMatrix, size,
+    ScaledPixels, Scene, SharedString, Size, size,
 };
 
 struct Entry {
@@ -219,12 +219,14 @@ fn tile_scene(tile: AtlasTile) -> Scene {
             ScaledPixels(tile.bounds.size.height.0 as f32),
         ),
     };
-    let content_mask = ClipMask::new(bounds);
+    let fast_content_mask = ClipMask::new(bounds);
+    let content_mask = fast_content_mask;
+    let fast_transform_index = 0;
     let mut scene = Scene::default();
     match tile.texture_id.kind {
         AtlasTextureKind::Monochrome => scene.insert_primitive(MonochromeSprite {
             order: 0,
-            pad: 0,
+            transform_index: fast_transform_index,
             tile,
             bounds,
             content_mask,
@@ -234,11 +236,10 @@ fn tile_scene(tile: AtlasTile) -> Scene {
                 l: 1.0,
                 a: 1.0,
             },
-            transformation: TransformationMatrix::default(),
         }),
         AtlasTextureKind::Polychrome => scene.insert_primitive(PolychromeSprite {
             order: 0,
-            pad: 0,
+            transform_index: fast_transform_index,
             tile,
             grayscale: PaddedBool32::from(false),
             opacity: 1.0,

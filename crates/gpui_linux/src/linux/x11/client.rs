@@ -82,7 +82,7 @@ const GPUI_X11_SCALE_FACTOR_ENV: &str = "GPUI_X11_SCALE_FACTOR";
 pub(crate) struct WindowRef {
     window: X11WindowStatePtr,
     pub(crate) refresh_state: Option<RefreshState>,
-    pub(crate) frame: Rc<crate::fast::x11_frame::FrameDemand>,
+    pub(crate) fast_frame: Rc<crate::fast::x11_frame::FrameDemand>,
     last_visibility: Visibility,
     is_mapped: bool,
 }
@@ -114,9 +114,6 @@ impl Deref for WindowRef {
 
 pub(crate) enum RefreshState {
     Hidden {
-        refresh_rate: Duration,
-    },
-    Parked {
         refresh_rate: Duration,
     },
     PeriodicRefresh {
@@ -187,10 +184,10 @@ pub struct X11ClientState {
     /// A weak pointer to this state, for event-loop callbacks registered by its methods.
     this: X11ClientStatePtr,
     pub(crate) loop_handle: LoopHandle<'static, ()>,
-    frame_ping: calloop::ping::Ping,
+    fast_frame_ping: calloop::ping::Ping,
     /// Long-lived sources this client registered on the loop, removed when its
     /// [`X11Connection`] drops.
-    registrations: Vec<RegistrationToken>,
+    pub(crate) registrations: Vec<RegistrationToken>,
     /// The environment this connection was made in, without its activation token.
     graphical_environment: GraphicalEnvironment,
 
@@ -503,7 +500,7 @@ impl X11Connection {
         };
 
         let background_executor = common.borrow().background_executor.clone();
-        let (frame_ping, frame_ping_source) =
+        let (fast_frame_ping, frame_ping_source) =
             calloop::ping::make_ping().context("failed to create X11 frame ping")?;
         let connection = X11Connection(X11Client(Rc::new_cyclic(|this| {
             RefCell::new(X11ClientState {
@@ -518,7 +515,7 @@ impl X11Connection {
                 last_modifiers_changed_event: Modifiers::default(),
                 last_capslock_changed_event: Capslock::default(),
                 loop_handle: handle.clone(),
-                frame_ping,
+                fast_frame_ping,
                 common,
                 last_click: Instant::now(),
                 last_mouse_button: None,
@@ -565,15 +562,7 @@ impl X11Connection {
             })
         })));
         // From here on, `Drop` removes whatever was registered if a later step fails.
-        let frame_token = handle
-            .insert_source(frame_ping_source, {
-                let client = connection.0.clone();
-                move |_, _, _| {
-                    crate::fast::x11_frame::restart_parked_refresh_loops(&mut client.0.borrow_mut())
-                }
-            })
-            .map_err(|err| anyhow!("Failed to initialize X11 frame source: {err:?}"))?;
-        connection.0.0.borrow_mut().registrations.push(frame_token);
+        crate::fast::x11_frame::register_frame_source(&handle, frame_ping_source, &connection.0)?;
         connection.register_sources(&handle, background_executor)?;
         let xcb_connection = connection.0.0.borrow().xcb_connection.clone();
         xcb_flush(&xcb_connection);
@@ -906,7 +895,7 @@ impl X11Client {
                 let mut state = self.0.borrow_mut();
                 if let Some(window_ref) = state.windows.get_mut(&event.window) {
                     window_ref.is_mapped = false;
-                    window_ref.window.set_mapped(false);
+                    crate::fast::x11_frame::FrameDemand::set_mapped(&window_ref.fast_frame, false);
                 }
                 handle_visibility_changed(state, event.window);
             }
@@ -914,7 +903,7 @@ impl X11Client {
                 let mut state = self.0.borrow_mut();
                 if let Some(window_ref) = state.windows.get_mut(&event.window) {
                     window_ref.is_mapped = true;
-                    window_ref.window.set_mapped(true);
+                    crate::fast::x11_frame::FrameDemand::set_mapped(&window_ref.fast_frame, true);
                 }
                 handle_visibility_changed(state, event.window);
             }
@@ -1254,9 +1243,7 @@ impl X11Client {
                 window.handle_input(PlatformInput::KeyUp(gpui::KeyUpEvent { keystroke }));
             }
             Event::XinputButtonPress(event) => {
-                let window = self
-                    .get_window(event.event)
-                    .or_else(|| crate::fast::composition::x11::pointer_window(event.event))?;
+                let window = self.fast_pointer_window(event.event)?;
                 let mut state = self.0.borrow_mut();
 
                 let modifiers = modifiers_from_xinput_info(event.mods);
@@ -1266,11 +1253,7 @@ impl X11Client {
                     px(event.event_x as f32 / u16::MAX as f32 / state.scale_factor),
                     px(event.event_y as f32 / u16::MAX as f32 / state.scale_factor),
                 );
-                let position = crate::fast::composition::x11::pointer_position(
-                    event.event,
-                    position,
-                    state.scale_factor,
-                );
+                let position = self.fast_pointer_pos(event.event, position, state.scale_factor);
 
                 if state.composing && state.ximc.is_some() {
                     drop(state);
@@ -1340,9 +1323,7 @@ impl X11Client {
                 }
             }
             Event::XinputButtonRelease(event) => {
-                let window = self
-                    .get_window(event.event)
-                    .or_else(|| crate::fast::composition::x11::pointer_window(event.event))?;
+                let window = self.fast_pointer_window(event.event)?;
                 let mut state = self.0.borrow_mut();
                 let modifiers = modifiers_from_xinput_info(event.mods);
                 state.modifiers = modifiers;
@@ -1351,11 +1332,7 @@ impl X11Client {
                     px(event.event_x as f32 / u16::MAX as f32 / state.scale_factor),
                     px(event.event_y as f32 / u16::MAX as f32 / state.scale_factor),
                 );
-                let position = crate::fast::composition::x11::pointer_position(
-                    event.event,
-                    position,
-                    state.scale_factor,
-                );
+                let position = self.fast_pointer_pos(event.event, position, state.scale_factor);
                 match button_or_scroll_from_event_detail(event.detail) {
                     Some(ButtonOrScroll::Button(button)) => {
                         let click_count = state.current_count;
@@ -1372,9 +1349,7 @@ impl X11Client {
                 }
             }
             Event::XinputMotion(event) => {
-                let window = self
-                    .get_window(event.event)
-                    .or_else(|| crate::fast::composition::x11::pointer_window(event.event))?;
+                let window = self.fast_pointer_window(event.event)?;
                 let mut state = self.0.borrow_mut();
                 state.restore_cursor_after_hide();
                 if window.is_blocked() {
@@ -1409,11 +1384,7 @@ impl X11Client {
                     px(event.event_x as f32 / u16::MAX as f32 / state.scale_factor),
                     px(event.event_y as f32 / u16::MAX as f32 / state.scale_factor),
                 );
-                let position = crate::fast::composition::x11::pointer_position(
-                    event.event,
-                    position,
-                    state.scale_factor,
-                );
+                let position = self.fast_pointer_pos(event.event, position, state.scale_factor);
                 let modifiers = modifiers_from_xinput_info(event.mods);
                 state.modifiers = modifiers;
                 drop(state);
@@ -1440,9 +1411,7 @@ impl X11Client {
                 }
             }
             Event::XinputEnter(event) if event.mode == xinput::NotifyMode::NORMAL => {
-                let window = self
-                    .get_window(event.event)
-                    .or_else(|| crate::fast::composition::x11::pointer_window(event.event))?;
+                let window = self.fast_pointer_window(event.event)?;
                 window.set_hovered(true);
                 let mut state = self.0.borrow_mut();
                 state.mouse_focused_window = Some(
@@ -1461,18 +1430,12 @@ impl X11Client {
                     px(event.event_x as f32 / u16::MAX as f32 / state.scale_factor),
                     px(event.event_y as f32 / u16::MAX as f32 / state.scale_factor),
                 );
-                let position = crate::fast::composition::x11::pointer_position(
-                    event.event,
-                    position,
-                    state.scale_factor,
-                );
+                let position = self.fast_pointer_pos(event.event, position, state.scale_factor);
                 let modifiers = modifiers_from_xinput_info(event.mods);
                 state.modifiers = modifiers;
                 drop(state);
 
-                let window = self
-                    .get_window(event.event)
-                    .or_else(|| crate::fast::composition::x11::pointer_window(event.event))?;
+                let window = self.fast_pointer_window(event.event)?;
                 window.handle_input(PlatformInput::MouseExited(gpui::MouseExitEvent {
                     pressed_button,
                     position,
@@ -1768,7 +1731,7 @@ impl X11Client {
             .resource_database
             .get_string("Xft.rgba", "Xft.Rgba")
             .is_some_and(|v| v.eq_ignore_ascii_case("bgr"));
-        let frame = crate::fast::x11_frame::FrameDemand::new(state.frame_ping.clone());
+        let fast_frame = crate::fast::x11_frame::FrameDemand::new(&state.fast_frame_ping);
         let window = X11Window::new(
             handle,
             X11ClientStatePtr(Rc::downgrade(&self.0)),
@@ -1786,7 +1749,7 @@ impl X11Client {
             parent_window,
             supports_xinput_gestures,
             is_bgr,
-            frame.clone(),
+            Rc::clone(&fast_frame),
         )?;
         check_reply(
             || "Failed to set XdndAware property",
@@ -1804,7 +1767,7 @@ impl X11Client {
         let window_ref = WindowRef {
             window: window.0.clone(),
             refresh_state: None,
-            frame,
+            fast_frame,
             last_visibility: Visibility::UNOBSCURED,
             is_mapped: false,
         };
@@ -2034,13 +1997,8 @@ impl X11ClientState {
         match (is_visible, window_ref.refresh_state.take()) {
             (false, refresh_state @ Some(RefreshState::Hidden { .. }))
             | (false, refresh_state @ None)
-            | (true, refresh_state @ Some(RefreshState::PeriodicRefresh { .. }))
-            | (true, refresh_state @ Some(RefreshState::Parked { .. })) => {
+            | (true, refresh_state @ Some(RefreshState::PeriodicRefresh { .. })) => {
                 window_ref.refresh_state = refresh_state;
-            }
-            (false, Some(RefreshState::Parked { refresh_rate })) => {
-                crate::fast::x11_frame::FrameDemand::hidden(&window_ref.frame);
-                window_ref.refresh_state = Some(RefreshState::Hidden { refresh_rate });
             }
             (
                 false,
@@ -2050,7 +2008,7 @@ impl X11ClientState {
                 }),
             ) => {
                 self.loop_handle.remove(event_loop_token);
-                crate::fast::x11_frame::FrameDemand::hidden(&window_ref.frame);
+                crate::fast::x11_frame::FrameDemand::hidden(&window_ref.fast_frame);
                 window_ref.refresh_state = Some(RefreshState::Hidden { refresh_rate });
             }
             (true, Some(RefreshState::Hidden { refresh_rate })) => {
@@ -2129,7 +2087,7 @@ impl X11ClientState {
                         let mut state = client.0.borrow_mut();
                         let xcb_connection = state.xcb_connection.clone();
                         if let Some(window) = state.windows.get_mut(&x_window) {
-                            crate::fast::x11_frame::FrameDemand::begin_tick(&window.frame);
+                            crate::fast::x11_frame::FrameDemand::begin_tick(&window.fast_frame);
                             let window = window.window.clone();
                             drop(state);
                             window.refresh(RequestFrameOptions {
@@ -2143,11 +2101,7 @@ impl X11ClientState {
                     };
                     client.process_x11_events(&xcb_connection).log_err();
 
-                    if crate::fast::x11_frame::park_refresh_loop(
-                        &mut client.0.borrow_mut(),
-                        x_window,
-                        refresh_rate,
-                    ) {
+                    if crate::fast::x11_frame::park_refresh_loop(&client, x_window) {
                         return calloop::timer::TimeoutAction::Drop;
                     }
 
@@ -2579,7 +2533,7 @@ fn current_pointer_device_states(
             }),
     );
     if pointer_device_states.is_empty() {
-        log::warn!("Found no xinput mouse pointers.");
+        log::error!("Found no xinput mouse pointers.");
     }
     Some(pointer_device_states)
 }

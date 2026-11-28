@@ -16,8 +16,8 @@ use gpui::{
     AtlasKey, AtlasTile, Bounds, ClipMask, Corners, DevicePixels, Edges, FontId, GlyphId, Hsla,
     ImageId, LayerFrame, LayerKey, MonochromeSprite, Path, PlatformAtlas, PolychromeSprite, Quad,
     RenderGlyphParams, RenderImageParams, Rgba, ScaledPixels, Scene, SceneLayers, Shadow, Size,
-    SubpixelSprite, TileCoord, TransformationMatrix, Underline, layer_tile_id,
-    layer_tile_texture_id, linear_color_stop, linear_gradient, point, px, rgba, size,
+    SubpixelSprite, TileCoord, Underline, layer_tile_id, layer_tile_texture_id, linear_color_stop,
+    linear_gradient, point, px, rgba, size,
 };
 use windows::Win32::{
     Foundation::HMODULE,
@@ -964,7 +964,11 @@ impl Harness {
                 .VSSetConstantBuffers(1, Some(slice::from_ref(&self.globals.batch_params_buffer)));
             context.PSSetConstantBuffers(0, Some(slice::from_ref(&globals)));
         }
-        self.globals.bind_transforms(context, &scene.transforms)?;
+        crate::fast::transforms::Buffers::bind(
+            &self.globals.fast_transforms,
+            context,
+            &scene.transforms,
+        )?;
         upload(&target, &mut self.pipelines, scene)?;
         draw_scene(&target, &mut self.pipelines, &mut self.frame, scene)?;
         unsafe { context.OMSetRenderTargets(None, None) };
@@ -1088,8 +1092,11 @@ fn read_back(
 }
 
 mod transforms {
-    use super::*;
-    use gpui::{Corners, Radians, TransformationMatrix, point, size};
+    use super::{Harness, device_size, pixel, quad, sp};
+    use gpui::{
+        Bounds, ClipMask, Corners, Hsla, Radians, ScaledPixels, Scene, TransformationMatrix, point,
+        rgba, size,
+    };
 
     const SIZE: usize = 200;
 
@@ -1254,7 +1261,8 @@ mod transforms {
 }
 
 mod groups {
-    use super::*;
+    use super::{Harness, device_size, pixel, quad, sp};
+    use gpui::{Hsla, Scene, rgba, size};
 
     const SIZE: usize = 200;
 
@@ -1373,7 +1381,10 @@ mod groups {
             eprintln!("skipped: no Direct3D 11 device");
             return;
         };
-        use gpui::BlendMode::*;
+        use gpui::BlendMode::{
+            Darken, Difference, Exclusion, HardLight, Lighten, Luminosity, Multiply, Normal,
+            PlusLighter, Screen,
+        };
         let mut check = |mode, expected: [u8; 3]| {
             let actual = blended_over_grey(&mut harness, mode);
             assert!(

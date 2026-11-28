@@ -12,8 +12,11 @@
 //! the shader reads as the viewport.
 
 use anyhow::{Context as _, Result};
-use gpui::{Bounds, DevicePixels, ScaledPixels, Scene, Size, point, size};
-use windows::Win32::Graphics::Direct3D11::{D3D11_TEXTURE2D_DESC, ID3D11Texture2D};
+use gpui::{Bounds, Corners, DevicePixels, ScaledPixels, Scene, Size, point, size};
+use windows::Win32::Graphics::Direct3D11::{
+    D3D11_TEXTURE2D_DESC, ID3D11Device, ID3D11RenderTargetView, ID3D11ShaderResourceView,
+    ID3D11Texture2D,
+};
 
 use crate::directx_renderer::{
     DirectXRenderer, PathRasterizationSprite, PathSprite,
@@ -200,9 +203,56 @@ pub(crate) fn shift_vertices(vertices: &mut [PathRasterizationSprite], renderer:
     move_vertices(vertices, window_region(renderer));
 }
 
-/// `set_regions` for upstream's own path drawing.
-pub(crate) fn set_regions(sprites: &mut [PathSprite], renderer: &DirectXRenderer) {
-    set_sprite_regions(sprites, window_region(renderer));
+/// The path intermediate texture a window starts with, before any path needs one.
+pub(crate) fn placeholder(
+    device: &ID3D11Device,
+) -> Result<(ID3D11Texture2D, Option<ID3D11ShaderResourceView>)> {
+    crate::directx_renderer::create_path_intermediate_texture(device, PLACEHOLDER.0, PLACEHOLDER.1)
+}
+
+/// The multisampled counterpart of [`placeholder`].
+pub(crate) fn placeholder_msaa(
+    device: &ID3D11Device,
+) -> Result<(ID3D11Texture2D, Option<ID3D11RenderTargetView>)> {
+    crate::directx_renderer::create_path_intermediate_msaa_texture_and_view(
+        device,
+        PLACEHOLDER.0,
+        PLACEHOLDER.1,
+    )
+}
+
+/// The rounded clip a path vertex carries, after its `bounds` in the vertex layout.
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub(crate) struct RoundedClip {
+    pub(crate) rounded_bounds: Bounds<ScaledPixels>,
+    pub(crate) corner_radii: Corners<ScaledPixels>,
+}
+
+impl RoundedClip {
+    pub(crate) fn of(mask: &gpui::ClipMask<ScaledPixels>) -> Self {
+        Self {
+            rounded_bounds: mask.rounded_bounds,
+            corner_radii: mask.corner_radii,
+        }
+    }
+}
+
+/// A path sprite for `bounds` that has no region yet.
+pub(crate) fn sprite(bounds: Bounds<ScaledPixels>) -> PathSprite {
+    PathSprite {
+        bounds,
+        fast_region: Default::default(),
+    }
+}
+
+/// `set_sprite_regions` for upstream's own path drawing.
+pub(crate) fn with_regions(
+    mut sprites: Vec<PathSprite>,
+    renderer: &DirectXRenderer,
+) -> Vec<PathSprite> {
+    set_sprite_regions(&mut sprites, window_region(renderer));
+    sprites
 }
 
 /// Moves a pass's path vertices into `region`.
@@ -217,7 +267,7 @@ pub(crate) fn move_vertices(
     for vertex in vertices {
         vertex.xy_position.x.0 -= dx;
         vertex.xy_position.y.0 -= dy;
-        for bounds in [&mut vertex.bounds, &mut vertex.rounded_bounds] {
+        for bounds in [&mut vertex.bounds, &mut vertex.fast_clip.rounded_bounds] {
             bounds.origin.x.0 -= dx;
             bounds.origin.y.0 -= dy;
         }
@@ -230,7 +280,7 @@ pub(crate) fn set_sprite_regions(sprites: &mut [PathSprite], region: Option<Boun
         return;
     };
     for sprite in sprites {
-        sprite.region = Bounds {
+        sprite.fast_region = Bounds {
             origin: point(
                 ScaledPixels(region.origin.x.0 as f32),
                 ScaledPixels(region.origin.y.0 as f32),

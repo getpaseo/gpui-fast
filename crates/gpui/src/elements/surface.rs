@@ -1,5 +1,5 @@
 use crate::{
-    App, Bounds, DevicePixels, Element, ElementId, ExternalTexture, GlobalElementId,
+    App, Bounds, Element, ElementId, ExternalTexture, GlobalElementId,
     InspectorElementId, IntoElement, LayoutId, ObjectFit, Pixels, Style, StyleRefinement, Styled,
     Window,
 };
@@ -15,15 +15,8 @@ pub enum SurfaceSource {
     /// A CoreVideo image buffer
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     Surface(CFRetained<CVPixelBuffer>),
-    /// A GPU texture the renderer samples directly (an imported dma-buf, or a
-    /// test image).
+    /// A GPU texture the renderer samples directly, see [`crate::fast::misc::surface_texture`].
     Texture(ExternalTexture),
-}
-
-impl From<ExternalTexture> for SurfaceSource {
-    fn from(value: ExternalTexture) -> Self {
-        SurfaceSource::Texture(value)
-    }
 }
 
 #[cfg(any(target_os = "macos", target_os = "ios"))]
@@ -115,13 +108,7 @@ impl Element for Surface {
                 window.paint_surface(new_bounds, surface.clone());
             }
             SurfaceSource::Texture(texture) => {
-                let size = crate::size(
-                    DevicePixels(texture.size().width as i32),
-                    DevicePixels(texture.size().height as i32),
-                );
-                let new_bounds = self.object_fit.get_bounds(bounds, size);
-                // TODO: Add support for corner_radii
-                window.paint_external_texture(new_bounds, texture.clone());
+                crate::fast::misc::surface_texture::paint(window, &self.object_fit, bounds, texture);
             }
             #[allow(unreachable_patterns)]
             _ => {}

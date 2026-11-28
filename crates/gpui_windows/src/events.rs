@@ -171,16 +171,16 @@ impl WindowsWindowInner {
         }
     }
 
-    fn handle_move_msg(self: &Rc<Self>, handle: HWND, lparam: LPARAM) -> Option<isize> {
+    fn handle_move_msg(&self, handle: HWND, lparam: LPARAM) -> Option<isize> {
         let origin = logical_point(
             lparam.signed_loword() as f32,
             lparam.signed_hiword() as f32,
             self.state.scale_factor.get(),
         );
         self.state.origin.set(origin);
-        let window_size = self.state.logical_size.get();
-        let center_x = origin.x.as_f32() + window_size.width.as_f32() / 2.;
-        let center_y = origin.y.as_f32() + window_size.height.as_f32() / 2.;
+        let size = self.state.logical_size.get();
+        let center_x = origin.x.as_f32() + size.width.as_f32() / 2.;
+        let center_y = origin.y.as_f32() + size.height.as_f32() / 2.;
         let monitor_bounds = self.state.display.get().bounds();
         if center_x < monitor_bounds.left().as_f32()
             || center_x > monitor_bounds.right().as_f32()
@@ -198,7 +198,10 @@ impl WindowsWindowInner {
                 )?);
             }
         }
-        self.report_moved();
+        if let Some(mut callback) = self.state.callbacks.moved.take() {
+            callback();
+            self.state.callbacks.moved.set(Some(callback));
+        }
         Some(0)
     }
 
@@ -254,7 +257,7 @@ impl WindowsWindowInner {
     }
 
     fn handle_size_change(
-        self: &Rc<Self>,
+        &self,
         device_size: Size<DevicePixels>,
         scale_factor: f32,
         should_resize_renderer: bool,
@@ -265,46 +268,10 @@ impl WindowsWindowInner {
         if should_resize_renderer {
             crate::fast::device_recovery::resize(self, device_size);
         }
-        // The renderer and the recorded size are updated here, synchronously:
-        // the frame that follows this message must see the new size, and only
-        // the *callback* is re-entrant (it runs `Window::update`, which borrows
-        // the `App`). See `report_resized`.
-        self.report_resized(new_logical_size, scale_factor);
-    }
-
-    /// Delivers a resize to GPUI after the window procedure returns.
-    ///
-    /// `WM_SIZE` can arrive while the `App` is already borrowed by the caller:
-    /// a `Window::resize` from inside an update calls `SetWindowPos`, Windows
-    /// dispatches `WM_SIZE` synchronously, and the callback then runs
-    /// re-entrantly. Borrowing again there would log "RefCell already borrowed"
-    /// and drop the bounds change, which is why this is deferred. Delivery
-    /// through the foreground executor keeps arrival order, and the size the
-    /// renderer was already given above is the one the next frame draws.
-    fn report_resized(self: &Rc<Self>, size: Size<Pixels>, scale_factor: f32) {
-        let this = self.clone();
-        self.executor
-            .spawn(async move {
-                if let Some(mut callback) = this.state.callbacks.resize.take() {
-                    callback(size, scale_factor);
-                    this.state.callbacks.resize.set(Some(callback));
-                }
-            })
-            .detach();
-    }
-
-    /// Delivers a move to GPUI after the window procedure returns, for the
-    /// same reason as `report_resized`.
-    fn report_moved(self: &Rc<Self>) {
-        let this = self.clone();
-        self.executor
-            .spawn(async move {
-                if let Some(mut callback) = this.state.callbacks.moved.take() {
-                    callback();
-                    this.state.callbacks.moved.set(Some(callback));
-                }
-            })
-            .detach();
+        if let Some(mut callback) = self.state.callbacks.resize.take() {
+            callback(new_logical_size, scale_factor);
+            self.state.callbacks.resize.set(Some(callback));
+        }
     }
 
     fn handle_size_move_loop(&self, handle: HWND) -> Option<isize> {
@@ -380,12 +347,7 @@ impl WindowsWindowInner {
         Some(0)
     }
 
-    fn handle_mouse_move_msg(
-        self: &Rc<Self>,
-        handle: HWND,
-        lparam: LPARAM,
-        wparam: WPARAM,
-    ) -> Option<isize> {
+    fn handle_mouse_move_msg(&self, handle: HWND, lparam: LPARAM, wparam: WPARAM) -> Option<isize> {
         self.start_tracking_mouse(handle, TME_LEAVE);
         self.restore_cursor_after_hide();
 
@@ -430,36 +392,20 @@ impl WindowsWindowInner {
         if handled { Some(0) } else { Some(1) }
     }
 
-    fn handle_mouse_leave_msg(self: &Rc<Self>) -> Option<isize> {
+    fn handle_mouse_leave_msg(&self) -> Option<isize> {
         self.state.hovered.set(false);
         // The next window's `WM_SETCURSOR` picks its own cursor, so we just clear
         // the flag for tight `is_cursor_visible()` semantics.
         self.state.cursor_visible.store(true, Ordering::Relaxed);
-        self.report_hovered_status_change(false);
+        if let Some(mut callback) = self.state.callbacks.hovered_status_change.take() {
+            callback(false);
+            self.state
+                .callbacks
+                .hovered_status_change
+                .set(Some(callback));
+        }
 
         Some(0)
-    }
-
-    /// Delivers a hover change after the window procedure returns.
-    ///
-    /// The callback runs `Window::update`, which borrows the `App`; this
-    /// procedure can run while `App` is already borrowed by the caller (a
-    /// mouse move delivered from inside an update, or a `TrackMouseEvent`
-    /// notification), and borrowing again logs "RefCell already borrowed" and
-    /// drops the notification. The activation path defers the same way.
-    fn report_hovered_status_change(self: &Rc<Self>, hovered: bool) {
-        let this = self.clone();
-        self.executor
-            .spawn(async move {
-                if let Some(mut callback) = this.state.callbacks.hovered_status_change.take() {
-                    callback(hovered);
-                    this.state
-                        .callbacks
-                        .hovered_status_change
-                        .set(Some(callback));
-                }
-            })
-            .detach();
     }
 
     fn handle_syskeyup_msg(&self, wparam: WPARAM, lparam: LPARAM) -> Option<isize> {
@@ -925,7 +871,7 @@ impl WindowsWindowInner {
     }
 
     fn handle_dpi_changed_msg(
-        self: &Rc<Self>,
+        &self,
         handle: HWND,
         wparam: WPARAM,
         lparam: LPARAM,
@@ -1087,7 +1033,7 @@ impl WindowsWindowInner {
         drag_area
     }
 
-    fn handle_nc_mouse_move_msg(self: &Rc<Self>, handle: HWND, lparam: LPARAM) -> Option<isize> {
+    fn handle_nc_mouse_move_msg(&self, handle: HWND, lparam: LPARAM) -> Option<isize> {
         self.start_tracking_mouse(handle, TME_LEAVE | TME_NONCLIENT);
         self.restore_cursor_after_hide();
 
@@ -1409,6 +1355,13 @@ impl WindowsWindowInner {
             if force_render {
                 self.state.force_render_pending.set(true);
             }
+            // Validate the region so a nested message pump doesn't keep
+            // re-dispatching WM_PAINT for the still-invalid region in a busy
+            // loop until the in-progress draw unwinds. The vsync thread
+            // re-invalidates every window on each vsync (see
+            // `begin_vsync_thread`), so the deferred frame still gets drawn,
+            // at most one vsync late.
+            unsafe { ValidateRect(Some(handle), None).ok().log_err() };
             crate::fast::frame_schedule::defer_draw(self, handle);
             return Some(0);
         };
@@ -1496,7 +1449,7 @@ impl WindowsWindowInner {
         }
     }
 
-    fn start_tracking_mouse(self: &Rc<Self>, handle: HWND, flags: TRACKMOUSEEVENT_FLAGS) {
+    fn start_tracking_mouse(&self, handle: HWND, flags: TRACKMOUSEEVENT_FLAGS) {
         if !self.state.hovered.get() {
             self.state.hovered.set(true);
             unsafe {
@@ -1508,7 +1461,13 @@ impl WindowsWindowInner {
                 })
                 .log_err()
             };
-            self.report_hovered_status_change(true);
+            if let Some(mut callback) = self.state.callbacks.hovered_status_change.take() {
+                callback(true);
+                self.state
+                    .callbacks
+                    .hovered_status_change
+                    .set(Some(callback));
+            }
         }
     }
 

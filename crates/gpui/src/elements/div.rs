@@ -1959,22 +1959,7 @@ impl Element for Div {
         self.interactivity
             .override_role
             .filter(|role| *role != accesskit::Role::GenericContainer)
-            // Something a user can click is a button unless it says otherwise,
-            // so assistive technology (and GUI drivers) can find and press it.
-            .or_else(|| {
-                let interactivity = &self.interactivity;
-                if interactivity.override_role.is_some() {
-                    None
-                } else if !interactivity.click_listeners.is_empty() {
-                    Some(accesskit::Role::Button)
-                } else if interactivity.scroll_offset.is_some() {
-                    // So a GUI driver's ScrollIntoView can find the containers to scroll.
-                    Some(accesskit::Role::ScrollView)
-                } else {
-                    // Reachable so that it can be hovered (see `Interactivity::hovers`)
-                    interactivity.hovers().then_some(accesskit::Role::Group)
-                }
-            })
+            .or_else(|| crate::fast::a11y::fallback_role(&self.interactivity))
     }
 
     fn write_a11y_info(&self, node: &mut accesskit::Node) {
@@ -2479,7 +2464,7 @@ impl Interactivity {
 
                 window.with_text_style(style.text_style().cloned(), |window| {
                     window.with_clip_mask(
-                        style.overflow_clip_mask(bounds, window.rem_size()),
+                        style.fast_overflow_clip_mask(bounds, window.rem_size()),
                         |window| {
                             let hitbox = if self.should_insert_hitbox(&style, window, cx) {
                                 Some(window.insert_hitbox(bounds, self.hitbox_behavior))
@@ -2642,7 +2627,7 @@ impl Interactivity {
                     style.paint(bounds, window, cx, |window: &mut Window, cx: &mut App| {
                         window.with_text_style(style.text_style().cloned(), |window| {
                             window.with_clip_mask(
-                                style.overflow_clip_mask(bounds, window.rem_size()),
+                                style.fast_overflow_clip_mask(bounds, window.rem_size()),
                                 |window| {
                                     window.with_tab_group(tab_group, |window| {
                                         // Register the container's own focus handle *inside* its
@@ -3595,16 +3580,6 @@ impl Interactivity {
         style
     }
 
-    /// Whether hovering it changes anything: its style, a group's, a listener or
-    /// a tooltip. Assistive technology hovers it with `ShowTooltip`, which a
-    /// window handles as the pointer moving onto its center.
-    pub(crate) fn hovers(&self) -> bool {
-        self.hover_style.is_some()
-            || self.group.is_some()
-            || self.hover_listener.is_some()
-            || self.tooltip_builder.is_some()
-    }
-
     pub(crate) fn write_a11y_info(&self, node: &mut accesskit::Node) {
         if let Some(id) = &self.aria.author_id {
             node.set_author_id(id.to_string());
@@ -3672,10 +3647,7 @@ impl Interactivity {
         if !self.click_listeners.is_empty() {
             node.add_action(accesskit::Action::Click);
         }
-        if self.hovers() {
-            node.add_action(accesskit::Action::ShowTooltip);
-            node.add_action(accesskit::Action::HideTooltip);
-        }
+        crate::fast::a11y::add_hover_actions(self, node);
         if self.tracked_focus_handle.is_some() || self.focusable {
             node.add_action(accesskit::Action::Focus);
         }

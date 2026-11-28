@@ -8,8 +8,8 @@ use std::{
 };
 
 pub(crate) struct ArenaElement {
-    value: *mut u8,
-    drop: unsafe fn(*mut u8),
+    pub(crate) value: *mut u8,
+    pub(crate) drop: unsafe fn(*mut u8),
 }
 
 impl Drop for ArenaElement {
@@ -52,7 +52,7 @@ impl Chunk {
         }
     }
 
-    fn allocate(&mut self, layout: alloc::Layout) -> Option<NonNull<u8>> {
+    pub(crate) fn allocate(&mut self, layout: alloc::Layout) -> Option<NonNull<u8>> {
         // Compute the allocation bounds in integer address space so that the
         // bounds check happens before any pointer offsetting. Offsetting a
         // pointer past the end of its allocation is undefined behavior even if
@@ -81,8 +81,8 @@ impl Chunk {
 pub struct Arena {
     pub(crate) chunks: Vec<Chunk>,
     pub(crate) elements: Vec<ArenaElement>,
-    valid: Rc<Cell<bool>>,
-    current_chunk_index: usize,
+    pub(crate) valid: Rc<Cell<bool>>,
+    pub(crate) current_chunk_index: usize,
     chunk_size: NonZeroUsize,
     pub(crate) scope_depth: usize,
     pub(crate) trim: crate::fast::arena::ChunkTrim,
@@ -199,32 +199,7 @@ impl Arena {
     }
 
     #[inline(never)]
-    /// [`Arena::alloc`] with the allocating compiled once for every type: `alloc` is inlined into
-    /// its caller, which is right for the few element types but is a copy of the bump, the chunk
-    /// growth and the bookkeeping for each of a caller's types. Here the caller names the layout and
-    /// how to drop the value, and gets the place to write it.
-    ///
-    /// # Safety
-    ///
-    /// The caller writes a value of the type `drop` drops, with `layout`, to the returned pointer
-    /// before anything can clear the arena (so: at once, without running other code).
-    #[inline(never)]
-    pub(crate) unsafe fn alloc_layout(
-        &mut self,
-        layout: alloc::Layout,
-        drop: unsafe fn(*mut u8),
-    ) -> (*mut u8, Rc<Cell<bool>>) {
-        let current_chunk = &mut self.chunks[self.current_chunk_index];
-        let ptr = if let Some(ptr) = current_chunk.allocate(layout) {
-            ptr.as_ptr()
-        } else {
-            self.allocate_next_chunk(layout)
-        };
-        self.elements.push(ArenaElement { value: ptr, drop });
-        (ptr, self.valid.clone())
-    }
-
-    fn allocate_next_chunk(&mut self, layout: alloc::Layout) -> *mut u8 {
+    pub(crate) fn allocate_next_chunk(&mut self, layout: alloc::Layout) -> *mut u8 {
         self.current_chunk_index += 1;
         if self.current_chunk_index >= self.chunks.len() {
             self.chunks.push(Chunk::new(self.chunk_size));
@@ -248,20 +223,11 @@ impl Arena {
 }
 
 pub struct ArenaBox<T: ?Sized> {
-    ptr: *mut T,
-    valid: Rc<Cell<bool>>,
+    pub(crate) ptr: *mut T,
+    pub(crate) valid: Rc<Cell<bool>>,
 }
 
 impl<T: ?Sized> ArenaBox<T> {
-    /// The box for a value written where [`Arena::alloc_layout`] said to.
-    ///
-    /// # Safety
-    ///
-    /// `ptr` and `valid` come from one `alloc_layout` call, and `ptr` holds the initialized value.
-    pub(crate) unsafe fn from_raw(ptr: *mut T, valid: Rc<Cell<bool>>) -> Self {
-        ArenaBox { ptr, valid }
-    }
-
     #[inline(always)]
     pub fn map<U: ?Sized>(mut self, f: impl FnOnce(&mut T) -> &mut U) -> ArenaBox<U> {
         ArenaBox {

@@ -11,11 +11,11 @@ pub fn derive_into_element(input: TokenStream) -> TokenStream {
         impl #impl_generics gpui::IntoElement for #type_name #type_generics
         #where_clause
         {
-            type Element = gpui::ViewElement<gpui::ErasedView>;
+            type Element = gpui::ViewElement<Self>;
 
             #[track_caller]
             fn into_element(self) -> Self::Element {
-                gpui::ViewElement::erased(self)
+                gpui::ViewElement::new(self)
             }
 
             #[track_caller]

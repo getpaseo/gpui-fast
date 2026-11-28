@@ -2,14 +2,14 @@ use crate::metal_atlas::MetalAtlas;
 use anyhow::{Context as _, Result};
 use block2::RcBlock;
 use gpui::{
-    AtlasTextureId, Background, Bounds, ClipMask, Corners, DevicePixels, PaintSurface, Path,
-    Point, PrimitiveBatch, ScaledPixels, Scene, Size, point, size,
+    AtlasTextureId, Background, Bounds, ContentMask, DevicePixels, PaintSurface, Path, Point,
+    PrimitiveBatch, ScaledPixels, Scene, Size, point, size,
 };
 #[cfg(any(test, feature = "bench-support", feature = "test-support"))]
 use image::RgbaImage;
 use objc2::{Message, rc::Retained, runtime::ProtocolObject};
 use objc2_core_foundation::{CFRetained, CGSize};
-use objc2_core_graphics::{CGColorSpace, kCGColorSpaceDisplayP3, kCGColorSpaceSRGB};
+use objc2_core_graphics::{CGColorSpace, kCGColorSpaceDisplayP3};
 use objc2_core_video::{
     CVMetalTexture, CVMetalTextureCache, CVMetalTextureGetTexture, CVPixelBufferGetHeight,
     CVPixelBufferGetHeightOfPlane, CVPixelBufferGetPixelFormatType, CVPixelBufferGetWidth,
@@ -18,8 +18,6 @@ use objc2_core_video::{
 use objc2_foundation::{NSRange, NSString};
 #[cfg(target_os = "macos")]
 use objc2_metal::MTLCopyAllDevices;
-#[cfg(any(test, feature = "bench-support", feature = "test-support"))]
-use objc2_metal::MTLRegion;
 use objc2_metal::{
     MTLBlendFactor, MTLBlendOperation, MTLBuffer, MTLClearColor, MTLCommandBuffer,
     MTLCommandEncoder, MTLCommandQueue, MTLCreateSystemDefaultDevice, MTLDevice, MTLDrawable,
@@ -28,26 +26,23 @@ use objc2_metal::{
     MTLRenderPipelineState, MTLResourceOptions, MTLStorageMode, MTLStoreAction, MTLTexture,
     MTLTextureDescriptor, MTLTextureType, MTLTextureUsage, MTLViewport,
 };
-use objc2_metal::{MTLBlitCommandEncoder, MTLOrigin, MTLSize};
+#[cfg(any(test, feature = "bench-support", feature = "test-support"))]
+use objc2_metal::{MTLBlitCommandEncoder, MTLOrigin, MTLRegion, MTLSize};
 use objc2_quartz_core::{CAMetalDrawable, CAMetalLayer};
 use parking_lot::Mutex;
 
-use std::{
-    cell::Cell, collections::HashMap, mem, mem::MaybeUninit, ops::Range, ptr, slice, sync::Arc,
-};
+use std::{cell::Cell, mem, mem::MaybeUninit, ops::Range, ptr, slice, sync::Arc};
 
 // Exported to metal
 pub(crate) type PointF = gpui::Point<f32>;
 
 #[cfg(not(feature = "runtime_shaders"))]
-pub(crate) const SHADERS_METALLIB: &[u8] =
-    include_bytes!(concat!(env!("OUT_DIR"), "/shaders.metallib"));
+const SHADERS_METALLIB: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shaders.metallib"));
 #[cfg(feature = "runtime_shaders")]
-pub(crate) const SHADERS_SOURCE_FILE: &str =
-    include_str!(concat!(env!("OUT_DIR"), "/stitched_shaders.metal"));
+const SHADERS_SOURCE_FILE: &str = include_str!(concat!(env!("OUT_DIR"), "/stitched_shaders.metal"));
 // Use 4x MSAA, all devices support it.
 // https://developer.apple.com/documentation/metal/mtldevice/1433355-supportstexturesamplecount
-pub(crate) const PATH_SAMPLE_COUNT: u32 = 4;
+const PATH_SAMPLE_COUNT: u32 = 4;
 /// Metal requires the offset a buffer is bound at to be 256-byte aligned.
 const INSTANCE_BUFFER_ALIGNMENT: usize = 256;
 const MAX_INSTANCE_BUFFER_SIZE: usize = 256 * 1024 * 1024;
@@ -63,14 +58,9 @@ pub fn new_renderer(
     MetalRenderer::new(context, transparent, use_display_p3)
 }
 
-pub fn new_overlay_renderer(context: self::Context, base: &Renderer) -> Result<Renderer> {
-    crate::fast::composition::new_overlay_renderer(context, base)
-}
-
 pub struct InstanceBufferPool {
-    pub(crate) buffer_size: usize,
+    buffer_size: usize,
     buffers: Vec<InstanceBuffer>,
-    pub(crate) shrink: crate::fast::buffer_shrink::Shrink,
 }
 
 impl Default for InstanceBufferPool {
@@ -78,12 +68,11 @@ impl Default for InstanceBufferPool {
         Self {
             buffer_size: 2 * 1024 * 1024,
             buffers: Vec::new(),
-            shrink: Default::default(),
         }
     }
 }
 
-pub(crate) struct InstanceBuffer {
+struct InstanceBuffer {
     metal_buffer: Retained<ProtocolObject<dyn MTLBuffer>>,
     size: usize,
 }
@@ -97,7 +86,7 @@ impl InstanceBufferPool {
         self.buffers.clear();
     }
 
-    pub(crate) fn acquire(
+    fn acquire(
         &mut self,
         device: &ProtocolObject<dyn MTLDevice>,
         unified_memory: bool,
@@ -122,7 +111,7 @@ impl InstanceBufferPool {
         })
     }
 
-    pub(crate) fn release(&mut self, buffer: InstanceBuffer) {
+    fn release(&mut self, buffer: InstanceBuffer) {
         if buffer.size == self.buffer_size {
             self.buffers.push(buffer)
         }
@@ -137,53 +126,34 @@ enum DisplayLinkMode {
 }
 
 pub struct MetalRenderer {
-    pub(crate) device: Retained<ProtocolObject<dyn MTLDevice>>,
-    pub(crate) layer: Option<Retained<CAMetalLayer>>,
+    device: Retained<ProtocolObject<dyn MTLDevice>>,
+    layer: Option<Retained<CAMetalLayer>>,
     is_apple_gpu: bool,
-    pub(crate) is_unified_memory: bool,
+    is_unified_memory: bool,
     presents_with_transaction: bool,
     display_link_mode: DisplayLinkMode,
     /// For headless rendering, tracks whether output should be opaque
-    pub(crate) opaque: bool,
-    pub(crate) command_queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
-    pub(crate) paths_rasterization_pipeline_state:
-        Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+    opaque: bool,
+    command_queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
+    paths_rasterization_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     path_sprites_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     shadows_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     quads_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     underlines_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     monochrome_sprites_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
-    pub(crate) polychrome_sprites_pipeline_state:
-        Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
-    destination_in_sprites_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
-    /// Set while a batch of mask sprites is drawn, which scale the backdrop
-    /// instead of covering it.
-    pub(crate) destination_in: bool,
+    polychrome_sprites_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     surfaces_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
-    pub(crate) unit_vertices: Retained<ProtocolObject<dyn MTLBuffer>>,
-    pub(crate) instance_buffer_pool: Arc<Mutex<InstanceBufferPool>>,
-    pub(crate) sprite_atlas: Arc<MetalAtlas>,
+    unit_vertices: Retained<ProtocolObject<dyn MTLBuffer>>,
+    instance_buffer_pool: Arc<Mutex<InstanceBufferPool>>,
+    sprite_atlas: Arc<MetalAtlas>,
     core_video_texture_cache: CFRetained<CVMetalTextureCache>,
-    pub(crate) path_intermediate_texture: Option<Retained<ProtocolObject<dyn MTLTexture>>>,
-    pub(crate) path_intermediate_msaa_texture: Option<Retained<ProtocolObject<dyn MTLTexture>>>,
+    path_intermediate_texture: Option<Retained<ProtocolObject<dyn MTLTexture>>>,
+    path_intermediate_msaa_texture: Option<Retained<ProtocolObject<dyn MTLTexture>>>,
     path_sample_count: u32,
-    pub(crate) fast_path_textures: crate::fast::path_textures::PathTextures,
     /// Offscreen render target reused across `render_scene` calls when
     /// rendering headlessly without reading pixels back.
     #[cfg(any(test, feature = "bench-support", feature = "test-support"))]
     headless_render_target: Option<Retained<ProtocolObject<dyn MTLTexture>>>,
-    /// The textures of this frame's effect groups, by group id.
-    pub(crate) effect_group_textures: HashMap<(u32, u8), Retained<ProtocolObject<dyn MTLTexture>>>,
-    /// Group textures of earlier frames, kept to be drawn into again.
-    effect_texture_pool: Vec<Retained<ProtocolObject<dyn MTLTexture>>>,
-    /// Counts of the effect-group work done since the renderer was made.
-    pub effect_stats: gpui::EffectStats,
-    /// A 1x1 texture bound where a draw has no backdrop.
-    dummy_backdrop: Retained<ProtocolObject<dyn MTLTexture>>,
-    /// What a blended sprite reads: a copy of the target made just before it.
-    pub(crate) backdrop: Option<Retained<ProtocolObject<dyn MTLTexture>>>,
-    backdrop_cache: Option<Retained<ProtocolObject<dyn MTLTexture>>>,
-    pub(crate) fast_layers: crate::fast::layers::TileCache,
 }
 
 #[repr(C)]
@@ -192,8 +162,6 @@ pub struct PathRasterizationVertex {
     pub st_position: Point<f32>,
     pub color: Background,
     pub bounds: Bounds<ScaledPixels>,
-    pub rounded_bounds: Bounds<ScaledPixels>,
-    pub corner_radii: Corners<ScaledPixels>,
 }
 
 impl MetalRenderer {
@@ -223,7 +191,7 @@ impl MetalRenderer {
         Self::new_internal(device, Some(layer), !transparent, instance_buffer_pool)
     }
 
-    pub(crate) fn configure_layer(
+    fn configure_layer(
         layer: &CAMetalLayer,
         device: &ProtocolObject<dyn MTLDevice>,
         transparent: bool,
@@ -239,14 +207,6 @@ impl MetalRenderer {
             } else {
                 log::error!("unable to create the Display P3 color space");
             }
-        } else if let Some(srgb) =
-            // SAFETY: The constant is extern, from Core Graphics
-            CGColorSpace::with_name(Some(unsafe { kCGColorSpaceSRGB }))
-        {
-            // The shaders write sRGB values, so say so: untagged, WindowServer
-            // treats them as device RGB and a wide-gamut display shows them
-            // differently from the same colour drawn by AppKit.
-            layer.setColorspace(Some(&srgb));
         }
         // Support direct-to-display rendering if the window is not transparent
         // https://developer.apple.com/documentation/metal/managing-your-game-window-for-metal-in-macos
@@ -307,12 +267,33 @@ impl MetalRenderer {
         MTLCreateSystemDefaultDevice().context("accessing a compatible Metal device")
     }
 
-    pub(crate) fn new_internal(
+    fn new_internal(
         device: Retained<ProtocolObject<dyn MTLDevice>>,
         layer: Option<Retained<CAMetalLayer>>,
         opaque: bool,
         instance_buffer_pool: Arc<Mutex<InstanceBufferPool>>,
     ) -> Result<Self> {
+        #[cfg(feature = "runtime_shaders")]
+        let library = device
+            .newLibraryWithSource_options_error(
+                &NSString::from_str(SHADERS_SOURCE_FILE),
+                Some(&objc2_metal::MTLCompileOptions::new()),
+            )
+            .context("building Metal library")?;
+        #[cfg(not(feature = "runtime_shaders"))]
+        let library = device
+            .newLibraryWithData_error(&dispatch2::DispatchData::from_static_bytes(
+                SHADERS_METALLIB,
+            ))
+            .context("loading Metal library")?;
+
+        fn to_float2_bits(point: PointF) -> u64 {
+            let mut output = point.y.to_bits() as u64;
+            output <<= 32;
+            output |= point.x.to_bits() as u64;
+            output
+        }
+
         // Shared memory can be used only if CPU and GPU share the same memory space.
         // https://developer.apple.com/documentation/metal/setting-resource-storage-modes
         // iOS does not support managed resources. Its simulator may report a
@@ -324,160 +305,102 @@ impl MetalRenderer {
         // https://developer.apple.com/documentation/metal/mtlgpufamily
         let is_apple_gpu = device.supportsFamily(MTLGPUFamily::Apple1);
 
-        let crate::fast::shared_device::Gpu {
-            unit_vertices,
-            paths_rasterization_pipeline_state,
-            path_sprites_pipeline_state,
-            shadows_pipeline_state,
-            quads_pipeline_state,
-            underlines_pipeline_state,
-            monochrome_sprites_pipeline_state,
-            polychrome_sprites_pipeline_state,
-            destination_in_sprites_pipeline_state,
-            surfaces_pipeline_state,
-        } = crate::fast::shared_device::gpu(&device, || {
-            #[cfg(feature = "runtime_shaders")]
-            let library = device
-                .newLibraryWithSource_options_error(
-                    &NSString::from_str(SHADERS_SOURCE_FILE),
-                    Some(&objc2_metal::MTLCompileOptions::new()),
-                )
-                .context("building Metal library")?;
-            #[cfg(not(feature = "runtime_shaders"))]
-            let library = device
-                .newLibraryWithData_error(&dispatch2::DispatchData::from_static_bytes(
-                    SHADERS_METALLIB,
-                ))
-                .context("loading Metal library")?;
+        let unit_vertices = [
+            to_float2_bits(point(0., 0.)),
+            to_float2_bits(point(1., 0.)),
+            to_float2_bits(point(0., 1.)),
+            to_float2_bits(point(0., 1.)),
+            to_float2_bits(point(1., 0.)),
+            to_float2_bits(point(1., 1.)),
+        ];
+        // SAFETY: Metal copies the live array using its exact byte length.
+        let unit_vertices = unsafe {
+            device.newBufferWithBytes_length_options(
+                ptr::NonNull::from(&unit_vertices).cast(),
+                mem::size_of_val(&unit_vertices),
+                if is_unified_memory {
+                    MTLResourceOptions::StorageModeShared
+                        | MTLResourceOptions::CPUCacheModeWriteCombined
+                } else {
+                    MTLResourceOptions::StorageModeManaged
+                },
+            )
+        }
+        .context("allocating unit vertex buffer")?;
 
-            fn to_float2_bits(point: PointF) -> u64 {
-                let mut output = point.y.to_bits() as u64;
-                output <<= 32;
-                output |= point.x.to_bits() as u64;
-                output
-            }
+        let paths_rasterization_pipeline_state = build_path_rasterization_pipeline_state(
+            &device,
+            &library,
+            "paths_rasterization",
+            "path_rasterization_vertex",
+            "path_rasterization_fragment",
+            MTLPixelFormat::BGRA8Unorm,
+            PATH_SAMPLE_COUNT,
+        )?;
+        let path_sprites_pipeline_state = build_path_sprite_pipeline_state(
+            &device,
+            &library,
+            "path_sprites",
+            "path_sprite_vertex",
+            "path_sprite_fragment",
+            MTLPixelFormat::BGRA8Unorm,
+        )?;
+        let shadows_pipeline_state = build_pipeline_state(
+            &device,
+            &library,
+            "shadows",
+            "shadow_vertex",
+            "shadow_fragment",
+            MTLPixelFormat::BGRA8Unorm,
+        )?;
+        let quads_pipeline_state = build_pipeline_state(
+            &device,
+            &library,
+            "quads",
+            "quad_vertex",
+            "quad_fragment",
+            MTLPixelFormat::BGRA8Unorm,
+        )?;
+        let underlines_pipeline_state = build_pipeline_state(
+            &device,
+            &library,
+            "underlines",
+            "underline_vertex",
+            "underline_fragment",
+            MTLPixelFormat::BGRA8Unorm,
+        )?;
+        let monochrome_sprites_pipeline_state = build_pipeline_state(
+            &device,
+            &library,
+            "monochrome_sprites",
+            "monochrome_sprite_vertex",
+            "monochrome_sprite_fragment",
+            MTLPixelFormat::BGRA8Unorm,
+        )?;
+        let polychrome_sprites_pipeline_state = build_pipeline_state(
+            &device,
+            &library,
+            "polychrome_sprites",
+            "polychrome_sprite_vertex",
+            "polychrome_sprite_fragment",
+            MTLPixelFormat::BGRA8Unorm,
+        )?;
+        let surfaces_pipeline_state = build_pipeline_state(
+            &device,
+            &library,
+            "surfaces",
+            "surface_vertex",
+            "surface_fragment",
+            MTLPixelFormat::BGRA8Unorm,
+        )?;
 
-            let unit_vertices = [
-                to_float2_bits(point(0., 0.)),
-                to_float2_bits(point(1., 0.)),
-                to_float2_bits(point(0., 1.)),
-                to_float2_bits(point(0., 1.)),
-                to_float2_bits(point(1., 0.)),
-                to_float2_bits(point(1., 1.)),
-            ];
-            // SAFETY: Metal copies the live array using its exact byte length.
-            let unit_vertices = unsafe {
-                device.newBufferWithBytes_length_options(
-                    ptr::NonNull::from(&unit_vertices).cast(),
-                    mem::size_of_val(&unit_vertices),
-                    if is_unified_memory {
-                        MTLResourceOptions::StorageModeShared
-                            | MTLResourceOptions::CPUCacheModeWriteCombined
-                    } else {
-                        MTLResourceOptions::StorageModeManaged
-                    },
-                )
-            }
-            .context("allocating unit vertex buffer")?;
-
-            let paths_rasterization_pipeline_state = build_path_rasterization_pipeline_state(
-                &device,
-                &library,
-                "paths_rasterization",
-                "path_rasterization_vertex",
-                "path_rasterization_fragment",
-                MTLPixelFormat::BGRA8Unorm,
-                PATH_SAMPLE_COUNT,
-            )?;
-            let path_sprites_pipeline_state = build_path_sprite_pipeline_state(
-                &device,
-                &library,
-                "path_sprites",
-                "path_sprite_vertex",
-                "path_sprite_fragment",
-                MTLPixelFormat::BGRA8Unorm,
-            )?;
-            let shadows_pipeline_state = build_pipeline_state(
-                &device,
-                &library,
-                "shadows",
-                "shadow_vertex",
-                "shadow_fragment",
-                MTLPixelFormat::BGRA8Unorm,
-            )?;
-            let quads_pipeline_state = build_pipeline_state(
-                &device,
-                &library,
-                "quads",
-                "quad_vertex",
-                "quad_fragment",
-                MTLPixelFormat::BGRA8Unorm,
-            )?;
-            let underlines_pipeline_state = build_pipeline_state(
-                &device,
-                &library,
-                "underlines",
-                "underline_vertex",
-                "underline_fragment",
-                MTLPixelFormat::BGRA8Unorm,
-            )?;
-            let monochrome_sprites_pipeline_state = build_pipeline_state(
-                &device,
-                &library,
-                "monochrome_sprites",
-                "monochrome_sprite_vertex",
-                "monochrome_sprite_fragment",
-                MTLPixelFormat::BGRA8Unorm,
-            )?;
-            let polychrome_sprites_pipeline_state = build_pipeline_state(
-                &device,
-                &library,
-                "polychrome_sprites",
-                "polychrome_sprite_vertex",
-                "polychrome_sprite_fragment",
-                MTLPixelFormat::BGRA8Unorm,
-            )?;
-            let destination_in_sprites_pipeline_state = build_blended_pipeline_state(
-                &device,
-                &library,
-                "destination_in_sprites",
-                "polychrome_sprite_vertex",
-                "polychrome_sprite_fragment",
-                MTLPixelFormat::BGRA8Unorm,
-                [
-                    MTLBlendFactor::Zero,
-                    MTLBlendFactor::Zero,
-                    MTLBlendFactor::SourceAlpha,
-                    MTLBlendFactor::SourceAlpha,
-                ],
-            )?;
-            let surfaces_pipeline_state = build_pipeline_state(
-                &device,
-                &library,
-                "surfaces",
-                "surface_vertex",
-                "surface_fragment",
-                MTLPixelFormat::BGRA8Unorm,
-            )?;
-
-            Ok(crate::fast::shared_device::Gpu {
-                unit_vertices,
-                paths_rasterization_pipeline_state,
-                path_sprites_pipeline_state,
-                shadows_pipeline_state,
-                quads_pipeline_state,
-                underlines_pipeline_state,
-                monochrome_sprites_pipeline_state,
-                polychrome_sprites_pipeline_state,
-                destination_in_sprites_pipeline_state,
-                surfaces_pipeline_state,
-            })
-        })?;
-        let dummy_backdrop = new_dummy_texture(&device)?;
-        let command_queue = crate::fast::dynamic_textures::command_queue(&device)?;
+        let command_queue = device.newCommandQueue().context("creating command queue")?;
         let supports_shared_storage = cfg!(target_os = "ios") || is_apple_gpu;
-        let sprite_atlas = crate::fast::shared_device::atlas(&device);
-        crate::fast::dynamic_textures::init(device.clone(), supports_shared_storage);
+        #[expect(
+            clippy::arc_with_non_send_sync,
+            reason = "PlatformWindow::sprite_atlas requires Arc, not Send or Sync"
+        )]
+        let sprite_atlas = Arc::new(MetalAtlas::new(device.clone(), supports_shared_storage));
         let mut cache = ptr::null_mut();
         // SAFETY: The output pointer is writable and both optional attribute dictionaries are absent.
         let status = unsafe {
@@ -507,8 +430,6 @@ impl MetalRenderer {
             underlines_pipeline_state,
             monochrome_sprites_pipeline_state,
             polychrome_sprites_pipeline_state,
-            destination_in_sprites_pipeline_state,
-            destination_in: false,
             surfaces_pipeline_state,
             unit_vertices,
             instance_buffer_pool,
@@ -517,16 +438,8 @@ impl MetalRenderer {
             path_intermediate_texture: None,
             path_intermediate_msaa_texture: None,
             path_sample_count: PATH_SAMPLE_COUNT,
-            fast_path_textures: Default::default(),
             #[cfg(any(test, feature = "bench-support", feature = "test-support"))]
             headless_render_target: None,
-            effect_group_textures: HashMap::new(),
-            effect_texture_pool: Vec::new(),
-            effect_stats: gpui::EffectStats::default(),
-            dummy_backdrop,
-            backdrop: None,
-            backdrop_cache: None,
-            fast_layers: crate::fast::layers::TileCache::default(),
         })
     }
 
@@ -596,14 +509,12 @@ impl MetalRenderer {
         if let Some(layer) = &self.layer {
             layer.setDrawableSize(CGSize::new(size.width.0 as f64, size.height.0 as f64));
         }
-        self.release_path_textures();
-        crate::fast::layers::TileCache::clear(&mut self.fast_layers);
+        if let Err(error) = self.update_path_intermediate_textures(size) {
+            log::error!("failed to resize path textures: {error:#}");
+        }
     }
 
-    pub(crate) fn update_path_intermediate_textures(
-        &mut self,
-        size: Size<DevicePixels>,
-    ) -> Result<()> {
+    fn update_path_intermediate_textures(&mut self, size: Size<DevicePixels>) -> Result<()> {
         // We are uncertain when this happens, but sometimes size can be 0 here. Most likely before
         // the layout pass on window creation. Zero-sized texture creation causes SIGABRT.
         // https://github.com/zed-industries/zed/issues/36229
@@ -735,129 +646,15 @@ impl MetalRenderer {
         }
     }
 
-    /// The texture blended sprites read: the backdrop copied for them, or a
-    /// stand-in.
-    pub(crate) fn backdrop_texture(&self) -> &ProtocolObject<dyn MTLTexture> {
-        self.backdrop.as_deref().unwrap_or(&self.dummy_backdrop)
-    }
-
-    /// Copies `target` into the texture blended sprites read, with a blit
-    /// that runs before the next render pass encoded on `command_buffer`.
-    pub(crate) fn copy_backdrop(
-        &mut self,
-        command_buffer: &ProtocolObject<dyn MTLCommandBuffer>,
-        target: &ProtocolObject<dyn MTLTexture>,
-    ) -> Result<()> {
-        let (width, height) = (target.width(), target.height());
-        let fits = |texture: &Retained<ProtocolObject<dyn MTLTexture>>| {
-            texture.width() == width && texture.height() == height
-        };
-        if !self.backdrop_cache.as_ref().is_some_and(fits) {
-            let descriptor = MTLTextureDescriptor::new();
-            // SAFETY: The dimensions are those of an existing 2D texture.
-            unsafe {
-                descriptor.setWidth(width);
-                descriptor.setHeight(height);
-            }
-            descriptor.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
-            descriptor.setUsage(MTLTextureUsage::ShaderRead);
-            descriptor.setStorageMode(MTLStorageMode::Private);
-            self.backdrop_cache = Some(
-                self.device
-                    .newTextureWithDescriptor(&descriptor)
-                    .context("allocating backdrop texture")?,
-            );
-        }
-        let backdrop = self
-            .backdrop_cache
-            .clone()
-            .context("retrieving backdrop texture")?;
-        let blit = command_buffer
-            .blitCommandEncoder()
-            .context("creating blit command encoder")?;
-        let origin = MTLOrigin { x: 0, y: 0, z: 0 };
-        // SAFETY: Both textures are 2D, the copied region is the whole of the
-        // target, and the backdrop has the same size and format.
-        unsafe {
-            blit.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
-                target,
-                0,
-                0,
-                origin,
-                MTLSize {
-                    width,
-                    height,
-                    depth: 1,
-                },
-                &backdrop,
-                0,
-                0,
-                origin,
-            );
-        }
-        blit.endEncoding();
-        self.backdrop = Some(backdrop);
-        Ok(())
-    }
-
-    /// Moves last frame's group textures back to the pool.
-    pub(crate) fn recycle_group_textures(&mut self) {
-        for (_, texture) in self.effect_group_textures.drain() {
-            self.effect_texture_pool.push(texture);
-        }
-        // Keep the pool from growing without bound.
-        for texture in self
-            .effect_texture_pool
-            .drain(256.min(self.effect_texture_pool.len())..)
-        {
-            self.effect_stats
-                .texture_released((texture.width() * texture.height() * 4) as u64);
-        }
-    }
-
-    /// A transparent-clearable texture of `width` by `height`, from the pool
-    /// when one of that size is free.
-    pub(crate) fn group_texture(
-        &mut self,
-        width: usize,
-        height: usize,
-    ) -> Result<Retained<ProtocolObject<dyn MTLTexture>>> {
-        if let Some(position) = self
-            .effect_texture_pool
-            .iter()
-            .position(|texture| texture.width() == width && texture.height() == height)
-        {
-            return Ok(self.effect_texture_pool.swap_remove(position));
-        }
-        self.effect_stats
-            .texture_allocated((width * height * 4) as u64);
-        let descriptor = MTLTextureDescriptor::new();
-        // SAFETY: The dimensions are positive and this descriptor creates a 2D texture.
-        unsafe {
-            descriptor.setWidth(width);
-            descriptor.setHeight(height);
-        }
-        descriptor.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
-        descriptor.setUsage(MTLTextureUsage::RenderTarget | MTLTextureUsage::ShaderRead);
-        descriptor.setStorageMode(MTLStorageMode::Private);
-        self.device
-            .newTextureWithDescriptor(&descriptor)
-            .context("allocating effect group texture")
-    }
-
-    pub(crate) fn render_frame(
+    fn render_frame(
         &mut self,
         scene: &Scene,
         texture: &ProtocolObject<dyn MTLTexture>,
         viewport_size: Size<DevicePixels>,
     ) -> Result<Retained<ProtocolObject<dyn MTLCommandBuffer>>> {
-        self.prepare_path_textures(scene, viewport_size)?;
-        // Tiles first: groups composite them too. A group's own pass has no
-        // layers, and must not age the cache.
-        if !crate::fast::effects::in_group_pass() {
-            crate::fast::layers::raster::rasterize_tiles(self, scene);
+        if self.path_intermediate_texture.is_none() {
+            self.update_path_intermediate_textures(viewport_size)?;
         }
-        crate::fast::effects::render_groups(self, scene, viewport_size)?;
         let mut writer = InstanceBufferWriter::new(
             &self.device,
             &self.instance_buffer_pool,
@@ -949,11 +746,7 @@ impl MetalRenderer {
     /// Renders a scene into a new offscreen texture of `size` and reads it
     /// back, without presenting anything.
     #[cfg(any(test, feature = "bench-support", feature = "test-support"))]
-    pub(crate) fn render_offscreen(
-        &mut self,
-        scene: &Scene,
-        size: Size<DevicePixels>,
-    ) -> Result<RgbaImage> {
+    fn render_offscreen(&mut self, scene: &Scene, size: Size<DevicePixels>) -> Result<RgbaImage> {
         if size.width.0 <= 0 || size.height.0 <= 0 {
             anyhow::bail!("Invalid size for render_offscreen: {:?}", size);
         }
@@ -1057,27 +850,11 @@ impl MetalRenderer {
         viewport_size: Size<DevicePixels>,
         surface_textures: &mut Vec<CFRetained<CVMetalTexture>>,
     ) -> Result<Retained<ProtocolObject<dyn MTLCommandBuffer>>> {
-        if let Some(command_buffer) = crate::fast::paths::draw_primitives_to_texture(
-            self,
-            scene,
-            instance_bindings,
-            writer,
-            texture,
-            viewport_size,
-            surface_textures,
-        )? {
-            return Ok(command_buffer);
-        }
         let command_queue = self.command_queue.clone();
         let command_buffer = command_queue
             .commandBuffer()
             .context("creating command buffer")?;
-        crate::fast::dynamic_textures::encode_uploads(&command_buffer);
-        let alpha = if self.opaque && !crate::fast::effects::in_group_pass() {
-            1.
-        } else {
-            0.
-        };
+        let alpha = if self.opaque { 1. } else { 0. };
 
         let mut command_encoder = new_command_encoder_for_texture(
             &command_buffer,
@@ -1140,31 +917,14 @@ impl MetalRenderer {
                         viewport_size,
                         &command_encoder,
                     ),
-                PrimitiveBatch::PolychromeSprites { texture_id, range } => {
-                    let blended = is_blend_batch(scene, &range);
-                    self.destination_in = is_destination_in_batch(scene, &range);
-                    if blended {
-                        command_encoder.endEncoding();
-                        self.copy_backdrop(&command_buffer, texture)?;
-                        command_encoder = new_command_encoder_for_texture(
-                            &command_buffer,
-                            texture,
-                            viewport_size,
-                            None,
-                        )?;
-                    }
-                    self.draw_polychrome_sprites(
+                PrimitiveBatch::PolychromeSprites { texture_id, range } => self
+                    .draw_polychrome_sprites(
                         texture_id,
                         range,
                         instance_bindings,
                         viewport_size,
                         &command_encoder,
-                    );
-                    if blended {
-                        self.backdrop = None;
-                        self.destination_in = false;
-                    }
-                }
+                    ),
                 PrimitiveBatch::Surfaces(range) => {
                     if let Err(error) = self.draw_surfaces(
                         &scene.surfaces[range.clone()],
@@ -1178,8 +938,6 @@ impl MetalRenderer {
                         return Err(error);
                     }
                 }
-                // External GPU textures are painted by the WGPU renderer only.
-                PrimitiveBatch::ExternalTextures(_) => {}
                 PrimitiveBatch::SubpixelSprites { .. } => unreachable!(),
             }
         }
@@ -1189,11 +947,11 @@ impl MetalRenderer {
         Ok(command_buffer)
     }
 
-    pub(crate) fn draw_paths_to_intermediate(
+    fn draw_paths_to_intermediate(
         &self,
         paths: &[Path<ScaledPixels>],
         writer: &mut InstanceBufferWriter,
-        mut viewport_size: Size<DevicePixels>,
+        viewport_size: Size<DevicePixels>,
         command_buffer: &ProtocolObject<dyn MTLCommandBuffer>,
     ) -> Result<bool> {
         if paths.is_empty() {
@@ -1211,11 +969,8 @@ impl MetalRenderer {
                 st_position: v.st_position,
                 color: path.color,
                 bounds: path.bounds.intersect(&path.content_mask.bounds),
-                rounded_bounds: path.content_mask.rounded_bounds,
-                corner_radii: path.content_mask.corner_radii,
             }));
         }
-        viewport_size = crate::fast::path_textures::to_region(self, &mut vertices, viewport_size);
         let vertex_instance_bindings = writer.write(&vertices)?;
 
         let render_pass_descriptor = MTLRenderPassDescriptor::new();
@@ -1276,7 +1031,7 @@ impl MetalRenderer {
         Ok(true)
     }
 
-    pub(crate) fn draw_shadows(
+    fn draw_shadows(
         &self,
         shadows: Range<usize>,
         instance_bindings: &InstanceBindings,
@@ -1291,16 +1046,6 @@ impl MetalRenderer {
         // SAFETY: Six unit vertices and the scene's shadow range match the uploaded shader layouts and slots.
         // Metal retains the buffers, writer.finish publishes their writes, and viewport bytes are copied.
         unsafe {
-            command_encoder.setVertexBuffer_offset_atIndex(
-                Some(&instance_bindings.transforms.buffer),
-                instance_bindings.transforms.offset,
-                TRANSFORMS_BUFFER_INDEX,
-            );
-            command_encoder.setFragmentBuffer_offset_atIndex(
-                Some(&instance_bindings.color_filters.buffer),
-                instance_bindings.color_filters.offset,
-                COLOR_FILTERS_BUFFER_INDEX,
-            );
             command_encoder.setVertexBuffer_offset_atIndex(
                 Some(&self.unit_vertices),
                 0,
@@ -1331,7 +1076,7 @@ impl MetalRenderer {
         }
     }
 
-    pub(crate) fn draw_quads(
+    fn draw_quads(
         &self,
         quads: Range<usize>,
         instance_bindings: &InstanceBindings,
@@ -1346,16 +1091,6 @@ impl MetalRenderer {
         // SAFETY: Six unit vertices and the scene's quad range match the uploaded shader layouts and slots.
         // Metal retains the buffers, writer.finish publishes their writes, and viewport bytes are copied.
         unsafe {
-            command_encoder.setVertexBuffer_offset_atIndex(
-                Some(&instance_bindings.transforms.buffer),
-                instance_bindings.transforms.offset,
-                TRANSFORMS_BUFFER_INDEX,
-            );
-            command_encoder.setFragmentBuffer_offset_atIndex(
-                Some(&instance_bindings.color_filters.buffer),
-                instance_bindings.color_filters.offset,
-                COLOR_FILTERS_BUFFER_INDEX,
-            );
             command_encoder.setVertexBuffer_offset_atIndex(
                 Some(&self.unit_vertices),
                 0,
@@ -1386,7 +1121,7 @@ impl MetalRenderer {
         }
     }
 
-    pub(crate) fn draw_paths_from_intermediate(
+    fn draw_paths_from_intermediate(
         &self,
         paths: &[Path<ScaledPixels>],
         writer: &mut InstanceBufferWriter,
@@ -1419,7 +1154,6 @@ impl MetalRenderer {
                 Some(intermediate_texture),
                 SpriteInputIndex::AtlasTexture as usize,
             );
-            crate::fast::path_textures::bind_region(self, command_encoder);
         }
 
         // When copying paths from the intermediate texture to the drawable,
@@ -1464,7 +1198,7 @@ impl MetalRenderer {
         Ok(())
     }
 
-    pub(crate) fn draw_underlines(
+    fn draw_underlines(
         &self,
         underlines: Range<usize>,
         instance_bindings: &InstanceBindings,
@@ -1479,16 +1213,6 @@ impl MetalRenderer {
         // SAFETY: Six unit vertices and the scene's underline range match the uploaded shader layouts and slots.
         // Metal retains the buffers, writer.finish publishes their writes, and viewport bytes are copied.
         unsafe {
-            command_encoder.setVertexBuffer_offset_atIndex(
-                Some(&instance_bindings.transforms.buffer),
-                instance_bindings.transforms.offset,
-                TRANSFORMS_BUFFER_INDEX,
-            );
-            command_encoder.setFragmentBuffer_offset_atIndex(
-                Some(&instance_bindings.color_filters.buffer),
-                instance_bindings.color_filters.offset,
-                COLOR_FILTERS_BUFFER_INDEX,
-            );
             command_encoder.setVertexBuffer_offset_atIndex(
                 Some(&self.unit_vertices),
                 0,
@@ -1519,7 +1243,7 @@ impl MetalRenderer {
         }
     }
 
-    pub(crate) fn draw_monochrome_sprites(
+    fn draw_monochrome_sprites(
         &self,
         texture_id: AtlasTextureId,
         sprites: Range<usize>,
@@ -1531,9 +1255,7 @@ impl MetalRenderer {
             return;
         }
 
-        let texture = crate::fast::dynamic_textures::metal_texture(&self.device, texture_id)
-            .or_else(|| self.sprite_atlas.metal_texture(texture_id));
-        let Some(texture) = texture else {
+        let Some(texture) = self.sprite_atlas.metal_texture(texture_id) else {
             return;
         };
         let texture_size = size(
@@ -1545,16 +1267,6 @@ impl MetalRenderer {
         // Metal retains the buffers and texture, and writer.finish publishes the instance writes.
         unsafe {
             command_encoder.setVertexBuffer_offset_atIndex(
-                Some(&instance_bindings.transforms.buffer),
-                instance_bindings.transforms.offset,
-                TRANSFORMS_BUFFER_INDEX,
-            );
-            command_encoder.setFragmentBuffer_offset_atIndex(
-                Some(&instance_bindings.color_filters.buffer),
-                instance_bindings.color_filters.offset,
-                COLOR_FILTERS_BUFFER_INDEX,
-            );
-            command_encoder.setVertexBuffer_offset_atIndex(
                 Some(&self.unit_vertices),
                 0,
                 SpriteInputIndex::Vertices as usize,
@@ -1593,7 +1305,7 @@ impl MetalRenderer {
         }
     }
 
-    pub(crate) fn draw_polychrome_sprites(
+    fn draw_polychrome_sprites(
         &self,
         texture_id: AtlasTextureId,
         sprites: Range<usize>,
@@ -1604,47 +1316,18 @@ impl MetalRenderer {
         if sprites.is_empty() {
             return;
         }
-        if crate::fast::layers::composite::draw_tiles(
-            self,
-            texture_id,
-            &sprites,
-            instance_bindings,
-            viewport_size,
-            command_encoder,
-        ) {
-            return;
-        }
 
-        let texture = match gpui::decode_effect_group(texture_id) {
-            Some(group) => self.effect_group_textures.get(&group).cloned(),
-            None => crate::fast::dynamic_textures::metal_texture(&self.device, texture_id)
-                .or_else(|| self.sprite_atlas.metal_texture(texture_id)),
-        };
-        let Some(texture) = texture else {
+        let Some(texture) = self.sprite_atlas.metal_texture(texture_id) else {
             return;
         };
         let texture_size = size(
             DevicePixels(texture.width() as i32),
             DevicePixels(texture.height() as i32),
         );
-        command_encoder.setRenderPipelineState(if self.destination_in {
-            &self.destination_in_sprites_pipeline_state
-        } else {
-            &self.polychrome_sprites_pipeline_state
-        });
+        command_encoder.setRenderPipelineState(&self.polychrome_sprites_pipeline_state);
         // SAFETY: The scene's sprite range, six unit vertices, and copied sizes match the shader layouts and slots.
         // Metal retains the buffers and texture, and writer.finish publishes the instance writes.
         unsafe {
-            command_encoder.setVertexBuffer_offset_atIndex(
-                Some(&instance_bindings.transforms.buffer),
-                instance_bindings.transforms.offset,
-                TRANSFORMS_BUFFER_INDEX,
-            );
-            command_encoder.setFragmentBuffer_offset_atIndex(
-                Some(&instance_bindings.color_filters.buffer),
-                instance_bindings.color_filters.offset,
-                COLOR_FILTERS_BUFFER_INDEX,
-            );
             command_encoder.setVertexBuffer_offset_atIndex(
                 Some(&self.unit_vertices),
                 0,
@@ -1674,10 +1357,6 @@ impl MetalRenderer {
                 Some(&texture),
                 SpriteInputIndex::AtlasTexture as usize,
             );
-            command_encoder.setFragmentTexture_atIndex(
-                Some(self.backdrop_texture()),
-                SpriteInputIndex::Backdrop as usize,
-            );
             command_encoder.drawPrimitives_vertexStart_vertexCount_instanceCount_baseInstance(
                 MTLPrimitiveType::Triangle,
                 0,
@@ -1688,7 +1367,7 @@ impl MetalRenderer {
         }
     }
 
-    pub(crate) fn draw_surfaces(
+    fn draw_surfaces(
         &mut self,
         surfaces: &[PaintSurface],
         first_surface: usize,
@@ -1803,7 +1482,7 @@ impl MetalRenderer {
     }
 }
 
-pub(crate) fn new_command_encoder_for_texture(
+fn new_command_encoder_for_texture(
     command_buffer: &ProtocolObject<dyn MTLCommandBuffer>,
     texture: &ProtocolObject<dyn MTLTexture>,
     viewport_size: Size<DevicePixels>,
@@ -1836,7 +1515,6 @@ pub(crate) fn new_command_encoder_for_texture(
         znear: 0.0,
         zfar: 1.0,
     });
-    crate::fast::rounded_clip::default_mask(&command_encoder);
     Ok(command_encoder)
 }
 
@@ -1872,72 +1550,13 @@ fn read_texture_to_image(texture: &ProtocolObject<dyn MTLTexture>) -> Result<Rgb
     RgbaImage::from_raw(width, height, pixels).context("creating RGBA image from pixel data")
 }
 
-/// Whether `range` of the scene's polychrome sprites is one that is combined
-/// with the backdrop under it.
-pub(crate) fn is_destination_in_batch(scene: &Scene, range: &Range<usize>) -> bool {
-    scene.polychrome_sprites.get(range.start).is_some_and(|sprite| {
-        sprite.mode() == gpui::BLEND_SPRITE
-            && sprite.blend() == gpui::BlendMode::DestinationIn as u32
-    })
-}
-
-pub(crate) fn is_blend_batch(scene: &Scene, range: &Range<usize>) -> bool {
-    scene
-        .polychrome_sprites
-        .get(range.start)
-        .is_some_and(|sprite| sprite.mode() == gpui::BLEND_SPRITE)
-}
-
-fn new_dummy_texture(
-    device: &ProtocolObject<dyn MTLDevice>,
-) -> Result<Retained<ProtocolObject<dyn MTLTexture>>> {
-    let descriptor = MTLTextureDescriptor::new();
-    // SAFETY: The dimensions are positive and this descriptor creates a 2D texture.
-    unsafe {
-        descriptor.setWidth(1);
-        descriptor.setHeight(1);
-    }
-    descriptor.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
-    descriptor.setUsage(MTLTextureUsage::ShaderRead);
-    device
-        .newTextureWithDescriptor(&descriptor)
-        .context("allocating placeholder backdrop texture")
-}
-
-pub(crate) fn build_pipeline_state(
+fn build_pipeline_state(
     device: &ProtocolObject<dyn MTLDevice>,
     library: &ProtocolObject<dyn MTLLibrary>,
     label: &str,
     vertex_fn_name: &str,
     fragment_fn_name: &str,
     pixel_format: MTLPixelFormat,
-) -> Result<Retained<ProtocolObject<dyn MTLRenderPipelineState>>> {
-    build_blended_pipeline_state(
-        device,
-        library,
-        label,
-        vertex_fn_name,
-        fragment_fn_name,
-        pixel_format,
-        [
-            MTLBlendFactor::SourceAlpha,
-            MTLBlendFactor::One,
-            MTLBlendFactor::OneMinusSourceAlpha,
-            MTLBlendFactor::OneMinusSourceAlpha,
-        ],
-    )
-}
-
-/// Like [`build_pipeline_state`], with the blend factors of the source's
-/// colour, its alpha, and the destination's colour and alpha.
-pub(crate) fn build_blended_pipeline_state(
-    device: &ProtocolObject<dyn MTLDevice>,
-    library: &ProtocolObject<dyn MTLLibrary>,
-    label: &str,
-    vertex_fn_name: &str,
-    fragment_fn_name: &str,
-    pixel_format: MTLPixelFormat,
-    factors: [MTLBlendFactor; 4],
 ) -> Result<Retained<ProtocolObject<dyn MTLRenderPipelineState>>> {
     let vertex_fn = library
         .newFunctionWithName(&NSString::from_str(vertex_fn_name))
@@ -1956,17 +1575,17 @@ pub(crate) fn build_blended_pipeline_state(
     color_attachment.setBlendingEnabled(true);
     color_attachment.setRgbBlendOperation(MTLBlendOperation::Add);
     color_attachment.setAlphaBlendOperation(MTLBlendOperation::Add);
-    color_attachment.setSourceRGBBlendFactor(factors[0]);
-    color_attachment.setSourceAlphaBlendFactor(factors[1]);
-    color_attachment.setDestinationRGBBlendFactor(factors[2]);
-    color_attachment.setDestinationAlphaBlendFactor(factors[3]);
+    color_attachment.setSourceRGBBlendFactor(MTLBlendFactor::SourceAlpha);
+    color_attachment.setSourceAlphaBlendFactor(MTLBlendFactor::One);
+    color_attachment.setDestinationRGBBlendFactor(MTLBlendFactor::OneMinusSourceAlpha);
+    color_attachment.setDestinationAlphaBlendFactor(MTLBlendFactor::OneMinusSourceAlpha);
 
     device
         .newRenderPipelineStateWithDescriptor_error(&descriptor)
         .with_context(|| format!("creating {label} render pipeline"))
 }
 
-pub(crate) fn build_path_sprite_pipeline_state(
+fn build_path_sprite_pipeline_state(
     device: &ProtocolObject<dyn MTLDevice>,
     library: &ProtocolObject<dyn MTLLibrary>,
     label: &str,
@@ -2001,7 +1620,7 @@ pub(crate) fn build_path_sprite_pipeline_state(
         .with_context(|| format!("creating {label} render pipeline"))
 }
 
-pub(crate) fn build_path_rasterization_pipeline_state(
+fn build_path_rasterization_pipeline_state(
     device: &ProtocolObject<dyn MTLDevice>,
     library: &ProtocolObject<dyn MTLLibrary>,
     label: &str,
@@ -2042,32 +1661,21 @@ pub(crate) fn build_path_rasterization_pipeline_state(
 }
 
 #[derive(Clone)]
-pub(crate) struct InstanceBinding {
-    pub(crate) buffer: Retained<ProtocolObject<dyn MTLBuffer>>,
-    pub(crate) offset: usize,
+struct InstanceBinding {
+    buffer: Retained<ProtocolObject<dyn MTLBuffer>>,
+    offset: usize,
 }
 
-pub(crate) struct InstanceBindings {
-    pub(crate) quads: InstanceBinding,
-    pub(crate) shadows: InstanceBinding,
-    pub(crate) underlines: InstanceBinding,
-    pub(crate) monochrome_sprites: InstanceBinding,
-    pub(crate) polychrome_sprites: InstanceBinding,
-    pub(crate) surfaces: InstanceBinding,
-    pub(crate) transforms: InstanceBinding,
-    pub(crate) color_filters: InstanceBinding,
+struct InstanceBindings {
+    quads: InstanceBinding,
+    shadows: InstanceBinding,
+    underlines: InstanceBinding,
+    monochrome_sprites: InstanceBinding,
+    polychrome_sprites: InstanceBinding,
+    surfaces: InstanceBinding,
 }
 
-/// The vertex buffer slot of the scene's transform table, in every pipeline.
-pub(crate) const TRANSFORMS_BUFFER_INDEX: usize = 8;
-
-/// The fragment buffer slot of the scene's colour filters, in every pipeline.
-pub(crate) const COLOR_FILTERS_BUFFER_INDEX: usize = 9;
-
-pub(crate) fn write_instances(
-    scene: &Scene,
-    writer: &mut InstanceBufferWriter,
-) -> Result<InstanceBindings> {
+fn write_instances(scene: &Scene, writer: &mut InstanceBufferWriter) -> Result<InstanceBindings> {
     Ok(InstanceBindings {
         quads: writer.write(&scene.quads)?,
         shadows: writer.write(&scene.shadows)?,
@@ -2078,12 +1686,10 @@ pub(crate) fn write_instances(
             bounds: surface.bounds,
             content_mask: surface.content_mask,
         }))?,
-        transforms: writer.write(scene.transforms.entries())?,
-        color_filters: writer.write(scene.transforms.filters())?,
     })
 }
 
-pub(crate) struct InstanceBufferWriter {
+struct InstanceBufferWriter {
     device: Retained<ProtocolObject<dyn MTLDevice>>,
     pool: Arc<Mutex<InstanceBufferPool>>,
     unified_memory: bool,
@@ -2093,7 +1699,7 @@ pub(crate) struct InstanceBufferWriter {
 }
 
 impl InstanceBufferWriter {
-    pub(crate) fn new(
+    fn new(
         device: &ProtocolObject<dyn MTLDevice>,
         pool: &Arc<Mutex<InstanceBufferPool>>,
         unified_memory: bool,
@@ -2136,7 +1742,7 @@ impl InstanceBufferWriter {
         Ok((binding, values))
     }
 
-    pub(crate) fn write<T>(&mut self, values: &[T]) -> Result<InstanceBinding> {
+    fn write<T>(&mut self, values: &[T]) -> Result<InstanceBinding> {
         let (binding, destination) = self.allocate::<T>(values.len())?;
         // SAFETY: The disjoint source and destination hold the same number of T values, and the destination stays MaybeUninit.
         unsafe {
@@ -2149,7 +1755,7 @@ impl InstanceBufferWriter {
         Ok(binding)
     }
 
-    pub(crate) fn write_iter<T>(
+    fn write_iter<T>(
         &mut self,
         values: impl ExactSizeIterator<Item = T>,
     ) -> Result<InstanceBinding> {
@@ -2186,13 +1792,12 @@ impl InstanceBufferWriter {
         Ok(())
     }
 
-    pub(crate) fn finish(self) -> InstanceBuffer {
+    fn finish(self) -> InstanceBuffer {
         let Self {
             unified_memory,
             filled,
             current,
             offset,
-            pool,
             ..
         } = self;
 
@@ -2214,8 +1819,6 @@ impl InstanceBufferWriter {
             }
         }
 
-        let used = filled.iter().map(|(_, written)| written).sum::<usize>() + offset;
-        crate::fast::instance_buffers::note_frame(&mut pool.lock(), used);
         // Metal retains encoded resources until the command buffer completes.
         // Only the final, largest buffer is worth keeping in the pool.
         drop(filled);
@@ -2245,14 +1848,12 @@ enum UnderlineInputIndex {
 }
 
 #[repr(C)]
-pub(crate) enum SpriteInputIndex {
+enum SpriteInputIndex {
     Vertices = 0,
     Sprites = 1,
     ViewportSize = 2,
     AtlasTextureSize = 3,
     AtlasTexture = 4,
-    Backdrop = 5,
-    PathRegion = 6,
 }
 
 #[repr(C)]
@@ -2266,7 +1867,7 @@ enum SurfaceInputIndex {
 }
 
 #[repr(C)]
-pub(crate) enum PathRasterizationInputIndex {
+enum PathRasterizationInputIndex {
     Vertices = 0,
     ViewportSize = 1,
 }
@@ -2281,7 +1882,7 @@ pub struct PathSprite {
 #[repr(C)]
 pub struct SurfaceBounds {
     pub bounds: Bounds<ScaledPixels>,
-    pub content_mask: ClipMask<ScaledPixels>,
+    pub content_mask: ContentMask<ScaledPixels>,
 }
 
 #[cfg(any(test, feature = "bench-support", feature = "test-support"))]
@@ -2437,706 +2038,6 @@ mod tests {
         Ok(())
     }
 
-    fn quad_under(
-        scene: &mut Scene,
-        matrix: gpui::TransformationMatrix,
-        bounds: Bounds<ScaledPixels>,
-        corner: f32,
-        mask: Option<Bounds<ScaledPixels>>,
-    ) {
-        let previous = scene.push_transform(matrix);
-        scene.insert_primitive(gpui::Quad {
-            order: 0,
-            border_style_and_transform: 0,
-            bounds,
-            content_mask: gpui::ClipMask::new(mask.unwrap_or(Bounds {
-                origin: gpui::point(ScaledPixels(0.), ScaledPixels(0.)),
-                size: gpui::size(ScaledPixels(200.), ScaledPixels(200.)),
-            })),
-            background: gpui::rgb(0xff0000).into(),
-            border_color: gpui::Hsla::default(),
-            corner_radii: gpui::Corners::all(ScaledPixels(corner)),
-            border_widths: gpui::Edges::default(),
-        });
-        scene.pop_transform(previous);
-    }
-
-    fn scaled_bounds(x: f32, y: f32, width: f32, height: f32) -> Bounds<ScaledPixels> {
-        Bounds {
-            origin: gpui::point(ScaledPixels(x), ScaledPixels(y)),
-            size: gpui::size(ScaledPixels(width), ScaledPixels(height)),
-        }
-    }
-
-    /// A matrix turning by `degrees` about `(cx, cy)`.
-    fn rotation_about(degrees: f32, cx: f32, cy: f32) -> gpui::TransformationMatrix {
-        gpui::TransformationMatrix::unit()
-            .translate(gpui::point(ScaledPixels(cx), ScaledPixels(cy)))
-            .rotate(gpui::Radians(degrees.to_radians()))
-            .translate(gpui::point(ScaledPixels(-cx), ScaledPixels(-cy)))
-    }
-
-    fn render(scene: &mut Scene) -> image::RgbaImage {
-        scene.finish();
-        let mut renderer = MetalHeadlessRenderer::new().unwrap();
-        gpui::PlatformHeadlessRenderer::render_scene_to_image(
-            &mut renderer,
-            scene,
-            gpui::size(DevicePixels(200), DevicePixels(200)),
-        )
-        .expect("the scene renders")
-    }
-
-    fn is_red(image: &image::RgbaImage, x: u32, y: u32) -> bool {
-        let pixel = image.get_pixel(x, y).0;
-        pixel[0] > 200 && pixel[1] < 60 && pixel[2] < 60 && pixel[3] > 200
-    }
-
-    fn grayscale() -> gpui::ColorFilter {
-        let row = [0.2126, 0.7152, 0.0722, 0., 0.];
-        gpui::ColorFilter {
-            rows: [row, row, row, [0., 0., 0., 1., 0.]],
-        }
-    }
-
-    /// Interleaved paths and quads: `overlap` puts each path on the last one, so
-    /// no two path batches can share a rasterization pass.
-    fn interleaved_paths(count: usize, overlap: bool) -> Scene {
-        let mut scene = Scene::default();
-        for index in 0..count {
-            let (column, row) = if overlap {
-                (0, 0)
-            } else {
-                (index % 40, index / 40)
-            };
-            let x = 20.0 + column as f32 * 56.0;
-            let y = 20.0 + row as f32 * 56.0;
-            scene.insert_primitive(gpui::Quad {
-                order: 0,
-                border_style_and_transform: 0,
-                bounds: scaled_bounds(x, y, 48., 48.),
-                content_mask: gpui::ClipMask::new(scaled_bounds(0., 0., 2400., 1600.)),
-                background: gpui::rgb(0x202020).into(),
-                border_color: gpui::Hsla::default(),
-                corner_radii: gpui::Corners::all(ScaledPixels(4.)),
-                border_widths: gpui::Edges::default(),
-            });
-            let mut path = gpui::Path::new(gpui::point(gpui::px(x + 4.), gpui::px(y + 4.)));
-            path.line_to(gpui::point(gpui::px(x + 44.), gpui::px(y + 10.)));
-            path.curve_to(
-                gpui::point(gpui::px(x + 10.), gpui::px(y + 44.)),
-                gpui::point(gpui::px(x + 40.), gpui::px(y + 40.)),
-            );
-            path.line_to(gpui::point(gpui::px(x + 4.), gpui::px(y + 4.)));
-            path.content_mask = gpui::ClipMask::new(gpui::Bounds {
-                origin: gpui::point(gpui::px(0.), gpui::px(0.)),
-                size: gpui::size(gpui::px(2400.), gpui::px(1600.)),
-            });
-            path.color = gpui::Hsla::from(gpui::rgba(0x3388ffff)).into();
-            scene.insert_primitive(path.scale(1.));
-        }
-        scene.finish();
-        scene
-    }
-
-    /// `cargo test -p gpui_apple path_pass_cost -- --ignored --nocapture`
-    #[test]
-    #[ignore = "a timing, not a check"]
-    fn path_pass_cost() {
-        let size = gpui::size(DevicePixels(2400), DevicePixels(1600));
-        for (name, overlap) in [("disjoint", false), ("stacked", true)] {
-            let scene = interleaved_paths(200, overlap);
-            let mut renderer = MetalHeadlessRenderer::new().unwrap();
-            for _ in 0..3 {
-                gpui::PlatformHeadlessRenderer::render_scene_to_image(&mut renderer, &scene, size)
-                    .unwrap();
-            }
-            let start = std::time::Instant::now();
-            for _ in 0..20 {
-                gpui::PlatformHeadlessRenderer::render_scene_to_image(&mut renderer, &scene, size)
-                    .unwrap();
-            }
-            println!("{name}: {:?} per frame", start.elapsed() / 20);
-        }
-    }
-
-    fn colored_quad(scene: &mut Scene, bounds: Bounds<ScaledPixels>, color: u32) {
-        scene.insert_primitive(gpui::Quad {
-            order: 0,
-            border_style_and_transform: 0,
-            bounds,
-            content_mask: gpui::ClipMask::new(scaled_bounds(0., 0., 4000., 4000.)),
-            background: gpui::rgb(color).into(),
-            border_color: gpui::Hsla::default(),
-            corner_radii: gpui::Corners::default(),
-            border_widths: gpui::Edges::default(),
-        });
-    }
-
-    #[test]
-    fn a_group_fades_its_children_as_one_picture() {
-        let mut scene = Scene::default();
-        let scope = scene.begin_effect_group(0.5);
-        colored_quad(&mut scene, scaled_bounds(20., 20., 100., 100.), 0xff0000);
-        colored_quad(&mut scene, scaled_bounds(60., 60., 100., 100.), 0x0000ff);
-        scene.end_effect_group(scope, scaled_bounds(0., 0., 200., 200.));
-        let image = render(&mut scene);
-        // Where the children overlap only the top one shows, at half strength
-        // over the black window: a per-child opacity would leave red in it.
-        let [r, g, b, a] = image.get_pixel(90, 90).0;
-        assert!(
-            r < 12 && g < 12 && b.abs_diff(128) < 6 && a == 255,
-            "{r} {g} {b} {a}"
-        );
-        let [r, g, b, _] = image.get_pixel(30, 30).0;
-        assert!(r.abs_diff(128) < 6 && g < 12 && b < 12, "{r} {g} {b}");
-        let [r, g, b, _] = image.get_pixel(150, 150).0;
-        assert!(r < 12 && g < 12 && b.abs_diff(128) < 6, "{r} {g} {b}");
-        assert_eq!(image.get_pixel(10, 10).0, [0, 0, 0, 255]);
-    }
-
-    #[test]
-    #[ignore = "a timing, not a check"]
-    fn group_pass_cost() {
-        let size = gpui::size(DevicePixels(2400), DevicePixels(1600));
-        // `churn` resizes every group each frame, so no pooled texture fits.
-        for (name, grouped, churn) in [
-            ("ungrouped", false, false),
-            ("200 groups", true, false),
-            ("200 groups, every texture new", true, true),
-        ] {
-            let scene_for = |frame: usize| {
-                let mut scene = Scene::default();
-                let extra = if churn { (frame % 40) as f32 } else { 0. };
-                for i in 0..200 {
-                    let (x, y) = ((i % 20) as f32 * 110., (i / 20) as f32 * 150.);
-                    let scope = grouped.then(|| scene.begin_effect_group(0.5));
-                    colored_quad(&mut scene, scaled_bounds(x, y, 100., 100.), 0xff0000);
-                    colored_quad(
-                        &mut scene,
-                        scaled_bounds(x + 30., y + 30., 100. + extra, 100. + extra),
-                        0x0000ff,
-                    );
-                    if let Some(scope) = scope {
-                        scene.end_effect_group(scope, scaled_bounds(0., 0., 2400., 1600.));
-                    }
-                }
-                scene.finish();
-                scene
-            };
-            let mut renderer = MetalHeadlessRenderer::new().unwrap();
-            let mut frame = 0;
-            let mut render = |renderer: &mut MetalHeadlessRenderer| {
-                let scene = scene_for(frame);
-                frame += 1;
-                gpui::PlatformHeadlessRenderer::render_scene_to_image(renderer, &scene, size)
-                    .unwrap();
-            };
-            for _ in 0..3 {
-                render(&mut renderer);
-            }
-            let start = std::time::Instant::now();
-            for _ in 0..40 {
-                render(&mut renderer);
-            }
-            println!(
-                "{name}: {:?} per frame, {:?}",
-                start.elapsed() / 40,
-                renderer.renderer.effect_stats
-            );
-        }
-    }
-
-    #[test]
-    fn a_replayed_group_renders_like_the_original() {
-        let mut first = Scene::default();
-        colored_quad(&mut first, scaled_bounds(0., 0., 30., 30.), 0x00ff00);
-        let scope = first.begin_effect_group(0.5);
-        colored_quad(&mut first, scaled_bounds(20., 20., 100., 100.), 0xff0000);
-        colored_quad(&mut first, scaled_bounds(60., 60., 100., 100.), 0x0000ff);
-        first.end_effect_group(scope, scaled_bounds(0., 0., 200., 200.));
-        let length = first.len();
-        let direct = render(&mut first);
-
-        let mut second = Scene::default();
-        // A group of its own first, so the replayed one is numbered anew.
-        let scope = second.begin_effect_group(1.0);
-        colored_quad(&mut second, scaled_bounds(170., 170., 20., 20.), 0xffffff);
-        second.end_effect_group(scope, scaled_bounds(0., 0., 200., 200.));
-        second.replay(0..length, &first);
-        second.finish();
-        let replayed = render(&mut second);
-        for (x, y) in [(10, 10), (30, 30), (90, 90), (150, 150), (5, 150)] {
-            assert_eq!(
-                direct.get_pixel(x, y).0,
-                replayed.get_pixel(x, y).0,
-                "{x},{y}"
-            );
-        }
-        assert_eq!(replayed.get_pixel(180, 180).0, [255, 255, 255, 255]);
-    }
-
-    fn triangle(scene: &mut Scene, x: f32, y: f32) {
-        let mut path = gpui::Path::new(gpui::point(gpui::px(x), gpui::px(y)));
-        path.line_to(gpui::point(gpui::px(x + 80.), gpui::px(y)));
-        path.line_to(gpui::point(gpui::px(x), gpui::px(y + 80.)));
-        path.line_to(gpui::point(gpui::px(x), gpui::px(y)));
-        path.content_mask = gpui::ClipMask::new(gpui::Bounds {
-            origin: gpui::point(gpui::px(0.), gpui::px(0.)),
-            size: gpui::size(gpui::px(200.), gpui::px(200.)),
-        });
-        path.color = gpui::Hsla::from(gpui::rgba(0x00ff00ff)).into();
-        scene.insert_primitive(path.scale(1.));
-    }
-
-    #[test]
-    fn a_path_in_a_group_is_faded_with_it() {
-        let mut scene = Scene::default();
-        let scope = scene.begin_effect_group(0.5);
-        triangle(&mut scene, 100., 100.);
-        colored_quad(&mut scene, scaled_bounds(90., 90., 30., 30.), 0xff0000);
-        scene.end_effect_group(scope, scaled_bounds(0., 0., 200., 200.));
-        let image = render(&mut scene);
-        // On the triangle's body, away from the quad.
-        let [r, g, b, _] = image.get_pixel(110, 150).0;
-        assert!(r < 12 && g.abs_diff(128) < 6 && b < 12, "{r} {g} {b}");
-        let [r, g, _, _] = image.get_pixel(100, 100).0;
-        assert!(r.abs_diff(128) < 6 && g < 12, "{r} {g}");
-        // Outside the triangle's hypotenuse.
-        assert_eq!(image.get_pixel(170, 170).0, [0, 0, 0, 255]);
-    }
-
-    #[test]
-    fn a_rotated_quad_in_a_group_is_where_it_would_be_without_one() {
-        let draw = |grouped: bool| {
-            let mut scene = Scene::default();
-            let scope = grouped.then(|| scene.begin_effect_group(1.0 - f32::EPSILON));
-            quad_under(
-                &mut scene,
-                rotation_about(45., 100., 100.),
-                scaled_bounds(70., 70., 60., 60.),
-                0.,
-                None,
-            );
-            if let Some(scope) = scope {
-                scene.end_effect_group(scope, scaled_bounds(0., 0., 200., 200.));
-            }
-            render(&mut scene)
-        };
-        let (plain, grouped) = (draw(false), draw(true));
-        for (x, y) in [(100, 100), (100, 62), (140, 100), (70, 70), (100, 150)] {
-            let (a, b) = (plain.get_pixel(x, y).0, grouped.get_pixel(x, y).0);
-            assert!(
-                a.iter().zip(&b).all(|(a, b)| a.abs_diff(*b) <= 2),
-                "{x},{y} {a:?} {b:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn a_group_in_a_group_fades_twice() {
-        let mut scene = Scene::default();
-        let outer = scene.begin_effect_group(0.5);
-        let inner = scene.begin_effect_group(0.5);
-        colored_quad(&mut scene, scaled_bounds(50., 50., 100., 100.), 0xffffff);
-        scene.end_effect_group(inner, scaled_bounds(0., 0., 200., 200.));
-        scene.end_effect_group(outer, scaled_bounds(0., 0., 200., 200.));
-        let image = render(&mut scene);
-        let [r, g, b, _] = image.get_pixel(100, 100).0;
-        assert!(
-            r.abs_diff(64) < 6 && g.abs_diff(64) < 6 && b.abs_diff(64) < 6,
-            "{r} {g} {b}"
-        );
-    }
-
-    #[test]
-    fn a_blurred_group_spreads_its_edges() {
-        let mut scene = Scene::default();
-        let scope = scene.begin_effect_group_with(1.0, gpui::GroupEffect::Blur { sigma: 4.0 });
-        colored_quad(&mut scene, scaled_bounds(80., 80., 40., 40.), 0xffffff);
-        scene.end_effect_group(scope, scaled_bounds(0., 0., 200., 200.));
-        let image = render(&mut scene);
-        // The black window shows white at the middle and nothing far away; on
-        // the edge the blur is half way, and a few pixels out it has begun.
-        let [r, ..] = image.get_pixel(100, 100).0;
-        assert!(r > 250, "{r}");
-        let [r, ..] = image.get_pixel(80, 100).0;
-        assert!(r.abs_diff(128) < 24, "edge {r}");
-        let [r, ..] = image.get_pixel(76, 100).0;
-        assert!(r > 10 && r < 90, "outside {r}");
-        let [r, ..] = image.get_pixel(60, 100).0;
-        assert!(r < 4, "far {r}");
-        // Symmetric: the same distance beyond the other side.
-        let [left, ..] = image.get_pixel(76, 100).0;
-        let [right, ..] = image.get_pixel(123, 100).0;
-        assert!(left.abs_diff(right) < 12, "{left} {right}");
-    }
-
-    #[test]
-    fn a_drop_shadow_is_drawn_beneath_the_group_offset() {
-        let mut scene = Scene::default();
-        let scope = scene.begin_effect_group_with(
-            1.0,
-            gpui::GroupEffect::DropShadow {
-                dx: 12.0,
-                dy: 12.0,
-                sigma: 2.0,
-                color: [0.0, 0.0, 1.0, 1.0],
-            },
-        );
-        colored_quad(&mut scene, scaled_bounds(40., 40., 60., 60.), 0xff0000);
-        scene.end_effect_group(scope, scaled_bounds(0., 0., 200., 200.));
-        let image = render(&mut scene);
-        // The picture itself is untouched; the shadow shows past its corner.
-        assert!(is_red(&image, 70, 70));
-        let [r, g, b, _] = image.get_pixel(105, 105).0;
-        assert!(r < 30 && g < 30 && b > 200, "shadow {r} {g} {b}");
-        let [r, g, b, _] = image.get_pixel(30, 30).0;
-        assert!(r == 0 && g == 0 && b == 0, "outside {r} {g} {b}");
-    }
-
-    #[test]
-    fn a_filter_outside_a_group_colours_its_picture_once() {
-        let mut scene = Scene::default();
-        let previous = scene.push_color_filter(grayscale());
-        let scope = scene.begin_effect_group(0.5);
-        colored_quad(&mut scene, scaled_bounds(20., 20., 100., 100.), 0xff0000);
-        colored_quad(&mut scene, scaled_bounds(60., 60., 100., 100.), 0xff0000);
-        scene.end_effect_group(scope, scaled_bounds(0., 0., 200., 200.));
-        scene.pop_transform(previous);
-        let image = render(&mut scene);
-        // Red turns to grey 54, and half of it over black is 27.
-        let [r, g, b, _] = image.get_pixel(90, 90).0;
-        assert!(
-            r.abs_diff(27) < 6 && g.abs_diff(27) < 6 && b.abs_diff(27) < 6,
-            "{r} {g} {b}"
-        );
-    }
-
-    #[test]
-    fn a_replayed_blurred_group_renders_like_the_original() {
-        let mut first = Scene::default();
-        let scope = first.begin_effect_group_with(
-            1.0,
-            gpui::GroupEffect::DropShadow {
-                dx: 10.0,
-                dy: 10.0,
-                sigma: 3.0,
-                color: [0.0, 0.0, 1.0, 1.0],
-            },
-        );
-        colored_quad(&mut first, scaled_bounds(40., 40., 60., 60.), 0xff0000);
-        first.end_effect_group(scope, scaled_bounds(0., 0., 200., 200.));
-        let length = first.len();
-        let direct = render(&mut first);
-        let mut second = Scene::default();
-        second.replay(0..length, &first);
-        let replayed = render(&mut second);
-        for (x, y) in [(70, 70), (105, 105), (38, 70), (112, 112), (30, 30)] {
-            assert_eq!(
-                direct.get_pixel(x, y).0,
-                replayed.get_pixel(x, y).0,
-                "{x},{y}"
-            );
-        }
-    }
-
-    /// Draws an orange group blended by `mode` over a grey window.
-    fn blended_over_grey(mode: gpui::BlendMode) -> [u8; 4] {
-        let mut scene = Scene::default();
-        colored_quad(&mut scene, scaled_bounds(0., 0., 200., 200.), 0x808080);
-        let scope = scene.begin_effect_group_blended(1.0, gpui::GroupEffect::None, mode);
-        colored_quad(&mut scene, scaled_bounds(50., 50., 100., 100.), 0xff8000);
-        scene.end_effect_group(scope, scaled_bounds(0., 0., 200., 200.));
-        let image = render(&mut scene);
-        // Outside the group the backdrop is untouched.
-        assert_eq!(image.get_pixel(10, 10).0, [128, 128, 128, 255]);
-        image.get_pixel(100, 100).0
-    }
-
-    fn assert_close(actual: [u8; 4], expected: [u8; 3]) {
-        assert!(
-            actual[..3]
-                .iter()
-                .zip(expected)
-                .all(|(a, e)| a.abs_diff(e) <= 3),
-            "{actual:?} vs {expected:?}"
-        );
-    }
-
-    #[test]
-    fn blend_modes_combine_a_group_with_the_backdrop() {
-        use gpui::BlendMode::*;
-        assert_close(blended_over_grey(Normal), [255, 128, 0]);
-        assert_close(blended_over_grey(Multiply), [128, 64, 0]);
-        assert_close(blended_over_grey(Screen), [255, 191, 128]);
-        assert_close(blended_over_grey(Difference), [127, 0, 128]);
-        assert_close(blended_over_grey(Exclusion), [127, 128, 128]);
-        assert_close(blended_over_grey(Darken), [128, 128, 0]);
-        assert_close(blended_over_grey(Lighten), [255, 128, 128]);
-        assert_close(blended_over_grey(HardLight), [255, 128, 0]);
-        assert_close(blended_over_grey(Luminosity), [152, 152, 152]);
-        assert_close(blended_over_grey(PlusLighter), [255, 255, 128]);
-    }
-
-    #[test]
-    fn a_blended_group_sees_only_the_isolated_group_it_is_in() {
-        let mut scene = Scene::default();
-        colored_quad(&mut scene, scaled_bounds(0., 0., 200., 200.), 0x808080);
-        let isolated = scene.begin_effect_group_with(1.0, gpui::GroupEffect::Isolate);
-        let inner = scene.begin_effect_group_blended(
-            1.0,
-            gpui::GroupEffect::None,
-            gpui::BlendMode::Multiply,
-        );
-        colored_quad(&mut scene, scaled_bounds(50., 50., 100., 100.), 0xff8000);
-        scene.end_effect_group(inner, scaled_bounds(0., 0., 200., 200.));
-        scene.end_effect_group(isolated, scaled_bounds(0., 0., 200., 200.));
-        let image = render(&mut scene);
-        // Multiplied with nothing, the orange stays as it is.
-        assert_close(image.get_pixel(100, 100).0, [255, 128, 0]);
-    }
-
-    #[test]
-    fn a_destination_in_group_keeps_the_isolated_group_only_where_it_is_opaque() {
-        let mut scene = Scene::default();
-        colored_quad(&mut scene, scaled_bounds(0., 0., 200., 200.), 0x808080);
-        let isolated = scene.begin_effect_group_with(1.0, gpui::GroupEffect::Isolate);
-        colored_quad(&mut scene, scaled_bounds(0., 0., 200., 200.), 0xff0000);
-        let mask = scene.begin_effect_group_blended(
-            1.0,
-            gpui::GroupEffect::None,
-            gpui::BlendMode::DestinationIn,
-        );
-        colored_quad(&mut scene, scaled_bounds(50., 50., 100., 100.), 0x0000ff);
-        scene.cover_effect_group(scaled_bounds(0., 0., 200., 200.));
-        scene.end_effect_group(mask, scaled_bounds(0., 0., 200., 200.));
-        scene.end_effect_group(isolated, scaled_bounds(0., 0., 200., 200.));
-        let image = render(&mut scene);
-        assert_close(image.get_pixel(100, 100).0, [255, 0, 0]);
-        assert_close(image.get_pixel(10, 10).0, [128, 128, 128]);
-    }
-
-    #[test]
-    fn primitives_replayed_inside_a_group_join_the_group_around_them() {
-        let paint = |scene: &mut Scene, from: Option<(&Scene, std::ops::Range<usize>)>| {
-            colored_quad(scene, scaled_bounds(0., 0., 200., 200.), 0x808080);
-            let isolated = scene.begin_effect_group_with(1.0, gpui::GroupEffect::Isolate);
-            let before = scene.len();
-            match from {
-                // The child as a previous frame painted it, inside its parent.
-                Some((previous, range)) => scene.replay(range, previous),
-                None => {
-                    let inner = scene.begin_effect_group_blended(
-                        1.0,
-                        gpui::GroupEffect::None,
-                        gpui::BlendMode::Multiply,
-                    );
-                    colored_quad(scene, scaled_bounds(50., 50., 100., 100.), 0xff8000);
-                    scene.end_effect_group(inner, scaled_bounds(0., 0., 200., 200.));
-                }
-            }
-            let after = scene.len();
-            scene.end_effect_group(isolated, scaled_bounds(0., 0., 200., 200.));
-            (before, after)
-        };
-        let mut first = Scene::default();
-        let (before, after) = paint(&mut first, None);
-        let direct = render(&mut first);
-        let mut second = Scene::default();
-        paint(&mut second, Some((&first, before..after)));
-        assert_eq!(second.groups.len(), first.groups.len());
-        let replayed = render(&mut second);
-        assert_eq!(direct.get_pixel(100, 100), replayed.get_pixel(100, 100));
-        assert_close(replayed.get_pixel(100, 100).0, [255, 128, 0]);
-    }
-
-    #[test]
-    fn a_replayed_isolated_group_with_a_blended_child_renders_like_the_original() {
-        let paint = |scene: &mut Scene| {
-            colored_quad(scene, scaled_bounds(0., 0., 200., 200.), 0x808080);
-            let isolated = scene.begin_effect_group_with(1.0, gpui::GroupEffect::Isolate);
-            let inner = scene.begin_effect_group_blended(
-                1.0,
-                gpui::GroupEffect::None,
-                gpui::BlendMode::Multiply,
-            );
-            colored_quad(scene, scaled_bounds(50., 50., 100., 100.), 0xff8000);
-            scene.end_effect_group(inner, scaled_bounds(0., 0., 200., 200.));
-            scene.end_effect_group(isolated, scaled_bounds(0., 0., 200., 200.));
-        };
-        let mut first = Scene::default();
-        paint(&mut first);
-        let length = first.len();
-        let direct = render(&mut first);
-        assert_close(direct.get_pixel(100, 100).0, [255, 128, 0]);
-        let mut second = Scene::default();
-        second.replay(0..length, &first);
-        let replayed = render(&mut second);
-        assert_eq!(direct.get_pixel(100, 100), replayed.get_pixel(100, 100));
-    }
-
-    #[test]
-    fn a_group_under_a_scale_is_as_sharp_as_the_same_content_without_one() {
-        let draw = |grouped: bool| {
-            let mut scene = Scene::default();
-            let scale = gpui::TransformationMatrix::unit()
-                .translate(gpui::point(ScaledPixels(100.), ScaledPixels(100.)))
-                .scale(gpui::size(2.0, 2.0))
-                .translate(gpui::point(ScaledPixels(-100.), ScaledPixels(-100.)));
-            let previous = scene.push_transform(scale);
-            let scope = grouped.then(|| scene.begin_effect_group(1.0 - f32::EPSILON));
-            scene.insert_primitive(gpui::Quad {
-                order: 0,
-                border_style_and_transform: 0,
-                bounds: scaled_bounds(85., 85., 30., 30.),
-                content_mask: gpui::ClipMask::new(scaled_bounds(0., 0., 200., 200.)),
-                background: gpui::rgb(0xff0000).into(),
-                border_color: gpui::Hsla::default(),
-                corner_radii: gpui::Corners::all(ScaledPixels(7.)),
-                border_widths: gpui::Edges::default(),
-            });
-            if let Some(scope) = scope {
-                scene.end_effect_group(scope, scaled_bounds(0., 0., 200., 200.));
-            }
-            scene.pop_transform(previous);
-            render(&mut scene)
-        };
-        let (plain, grouped) = (draw(false), draw(true));
-        let mut worst = 0;
-        for (a, b) in plain.pixels().zip(grouped.pixels()) {
-            for channel in 0..4 {
-                worst = worst.max(a.0[channel].abs_diff(b.0[channel]));
-            }
-        }
-        assert!(worst <= 2, "the largest difference is {worst}");
-    }
-
-    #[test]
-    fn a_color_filter_recolours_what_is_drawn_under_it() {
-        let mut scene = Scene::default();
-        let previous = scene.push_color_filter(grayscale());
-        quad_under(
-            &mut scene,
-            gpui::TransformationMatrix::unit(),
-            scaled_bounds(50., 50., 100., 100.),
-            0.,
-            None,
-        );
-        scene.pop_transform(previous);
-        // Drawn outside the filter, it keeps its colour.
-        quad_under(
-            &mut scene,
-            gpui::TransformationMatrix::unit(),
-            scaled_bounds(0., 0., 20., 20.),
-            0.,
-            None,
-        );
-        let image = render(&mut scene);
-        let [r, g, b, a] = image.get_pixel(100, 100).0;
-        assert!(
-            r.abs_diff(54) < 6 && g.abs_diff(54) < 6 && b.abs_diff(54) < 6,
-            "{r} {g} {b}"
-        );
-        assert_eq!(a, 255);
-        assert!(is_red(&image, 5, 5));
-    }
-
-    #[test]
-    fn a_color_filter_composes_with_a_transform() {
-        let mut scene = Scene::default();
-        let previous = scene.push_color_filter(grayscale());
-        quad_under(
-            &mut scene,
-            rotation_about(45., 100., 100.),
-            scaled_bounds(50., 50., 100., 100.),
-            0.,
-            None,
-        );
-        scene.pop_transform(previous);
-        let image = render(&mut scene);
-        let [r, g, b, _] = image.get_pixel(100, 45).0;
-        assert!(
-            r.abs_diff(g) < 3 && g.abs_diff(b) < 3 && r > 40,
-            "{r} {g} {b}"
-        );
-        assert!(!is_red(&image, 100, 100));
-    }
-
-    #[test]
-    fn a_rotated_quad_covers_the_rotated_rectangle() {
-        let mut scene = Scene::default();
-        quad_under(
-            &mut scene,
-            rotation_about(45., 100., 100.),
-            scaled_bounds(50., 50., 100., 100.),
-            0.,
-            None,
-        );
-        let image = render(&mut scene);
-        // The square's corners now sit on the axes, 70.7 from the centre.
-        assert!(is_red(&image, 100, 100));
-        assert!(is_red(&image, 100, 45));
-        assert!(is_red(&image, 155, 100));
-        // The unrotated corner is outside the diamond.
-        assert!(!is_red(&image, 54, 54));
-        assert!(!is_red(&image, 146, 146));
-    }
-
-    #[test]
-    fn a_rotated_quad_keeps_its_rounded_corners_exact() {
-        let mut scene = Scene::default();
-        quad_under(
-            &mut scene,
-            rotation_about(90., 100., 100.),
-            scaled_bounds(50., 50., 100., 100.),
-            30.,
-            None,
-        );
-        let image = render(&mut scene);
-        // A quarter turn maps the square onto itself, so the corner stays cut.
-        assert!(is_red(&image, 100, 100));
-        assert!(!is_red(&image, 53, 53));
-        assert!(is_red(&image, 70, 70));
-    }
-
-    #[test]
-    fn a_transformed_clip_is_the_rotated_rectangle() {
-        let mut scene = Scene::default();
-        // The mask is in the transform's local space: a 40 px strip of the quad.
-        quad_under(
-            &mut scene,
-            rotation_about(90., 100., 100.),
-            scaled_bounds(50., 50., 100., 100.),
-            0.,
-            Some(scaled_bounds(50., 50., 100., 40.)),
-        );
-        let image = render(&mut scene);
-        // Turned a quarter, the strip that was along the top runs down the right.
-        assert!(is_red(&image, 140, 100));
-        assert!(!is_red(&image, 60, 100));
-        assert!(!is_red(&image, 100, 60));
-    }
-
-    #[test]
-    fn a_translated_and_scaled_quad_lands_where_the_matrix_puts_it() {
-        let mut scene = Scene::default();
-        let matrix = gpui::TransformationMatrix::unit()
-            .translate(gpui::point(ScaledPixels(20.), ScaledPixels(10.)))
-            .scale(gpui::size(-1., 1.));
-        // Mirrored, the quad at x 100..140 lands at x -140..-100, then +20.
-        quad_under(
-            &mut scene,
-            matrix,
-            scaled_bounds(-140., 50., 40., 40.),
-            0.,
-            Some(scaled_bounds(-200., 0., 200., 200.)),
-        );
-        let image = render(&mut scene);
-        assert!(is_red(&image, 140, 80));
-        assert!(!is_red(&image, 60, 80));
-    }
-
     #[test]
     fn render_core_video_surface() {
         let surface_properties_key = unsafe { kCVPixelBufferIOSurfacePropertiesKey };
@@ -3185,7 +2086,7 @@ mod tests {
         scene.insert_primitive(PaintSurface {
             order: 0,
             bounds,
-            content_mask: ClipMask::new(bounds),
+            content_mask: ContentMask { bounds },
             image_buffer: image_buffer.clone(),
         });
         drop(image_buffer);
@@ -3239,75 +2140,5 @@ mod tests {
         command_buffer.waitUntilCompleted();
         assert_eq!(command_buffer.status(), MTLCommandBufferStatus::Completed);
         assert_eq!(read_texture_to_image(&target_texture).unwrap(), image);
-    }
-
-    /// A quad and a path that fill a rounded content mask: inside the square
-    /// but outside a rounded corner is the background, the edges are drawn.
-    #[test]
-    fn rounded_content_masks_clip_quads_and_paths() {
-        use gpui::{Hsla, Quad, px, rgba};
-
-        let square = Bounds {
-            origin: point(ScaledPixels(8.), ScaledPixels(8.)),
-            size: size(ScaledPixels(48.), ScaledPixels(48.)),
-        };
-        let mask = ClipMask {
-            bounds: square,
-            rounded_bounds: square,
-            corner_radii: Corners::all(ScaledPixels(16.)),
-        };
-        let background = Quad {
-            bounds: Bounds {
-                origin: Point::default(),
-                size: size(ScaledPixels(64.), ScaledPixels(64.)),
-            },
-            content_mask: ClipMask::new(Bounds {
-                origin: Point::default(),
-                size: size(ScaledPixels(64.), ScaledPixels(64.)),
-            }),
-            background: Hsla::from(rgba(0xffffffff)).into(),
-            ..Default::default()
-        };
-        let red = Hsla::from(rgba(0xff0000ff));
-
-        let mut quad_scene = Scene::default();
-        quad_scene.insert_primitive(background.clone());
-        quad_scene.insert_primitive(Quad {
-            bounds: square,
-            content_mask: mask,
-            background: red.into(),
-            ..Default::default()
-        });
-        quad_scene.finish();
-
-        let mut path = Path::new(point(px(8.), px(8.)));
-        path.line_to(point(px(56.), px(8.)));
-        path.line_to(point(px(56.), px(56.)));
-        path.line_to(point(px(8.), px(56.)));
-        path.line_to(point(px(8.), px(8.)));
-        path.content_mask = ClipMask {
-            bounds: square.map(|value| px(value.0)),
-            rounded_bounds: square.map(|value| px(value.0)),
-            corner_radii: Corners::all(px(16.)),
-        };
-        path.color = red.into();
-        let mut path_scene = Scene::default();
-        path_scene.insert_primitive(background);
-        path_scene.insert_primitive(path.scale(1.));
-        path_scene.finish();
-
-        let mut renderer =
-            MetalRenderer::new_headless(Arc::new(Mutex::new(Default::default()))).unwrap();
-        for scene in [&quad_scene, &path_scene] {
-            let image = renderer
-                .render_scene_to_image(scene, size(DevicePixels(64), DevicePixels(64)))
-                .unwrap();
-            let at = |x, y| image.get_pixel(x, y).0;
-            assert_eq!(at(10, 10), [255, 255, 255, 255], "a rounded corner is cut");
-            assert_eq!(at(53, 53), [255, 255, 255, 255], "a rounded corner is cut");
-            for (x, y) in [(32, 32), (32, 9), (9, 32), (54, 32), (32, 54)] {
-                assert_eq!(at(x, y), [255, 0, 0, 255], "({x}, {y}) is inside the mask");
-            }
-        }
     }
 }

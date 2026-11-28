@@ -124,9 +124,42 @@ pub(crate) fn frame_wake(coordinator: &DrawCoordinator) -> Arc<FrameWake> {
 pub(crate) fn take_request(hwnd: HWND, request: &FrameRequest) -> bool {
     #[cfg(test)]
     crate::fast::native_tests::before_frame_request(hwnd);
-    #[cfg(not(test))]
-    let _ = hwnd;
+    // A window that has been destroyed but whose `WM_GPUI_CLOSE_ONE_WINDOW` has not been
+    // processed yet is still in the tracked list. `IsWindowVisible`, `IsIconic` and
+    // `RedrawWindow` all fail on it, and every failure logs at ERROR once per frame.
+    if !unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(hwnd)) }.as_bool() {
+        return false;
+    }
     request.take()
+}
+
+/// Posts `message` to a tracked window. One that was closed but is not yet untracked is gone,
+/// which is expected and not worth an error.
+pub(crate) fn post_to_window(
+    hwnd: HWND,
+    message: u32,
+    wparam: windows::Win32::Foundation::WPARAM,
+    lparam: windows::Win32::Foundation::LPARAM,
+) {
+    use windows::Win32::{
+        Foundation::ERROR_INVALID_WINDOW_HANDLE, UI::WindowsAndMessaging::PostMessageW,
+    };
+    if let Err(error) = unsafe { PostMessageW(Some(hwnd), message, wparam, lparam) } {
+        if error.code() != windows::core::HRESULT::from_win32(ERROR_INVALID_WINDOW_HANDLE.0) {
+            log::error!("{error:#}");
+        }
+    }
+}
+
+/// Removes the first tracked window `matches` accepts.
+///
+/// The window may already be gone from the list: a close can be requested twice (the close
+/// hook and `Window::remove_window`), and the second `WM_GPUI_CLOSE_ONE_WINDOW` arrives after
+/// the first removed the entry, which must not panic inside the window procedure.
+pub(crate) fn untrack<T>(windows: &mut smallvec::SmallVec<[T; 4]>, matches: impl Fn(&T) -> bool) {
+    if let Some(index) = windows.iter().position(matches) {
+        windows.remove(index);
+    }
 }
 
 pub(crate) fn stop_vsync(stop: Arc<AtomicBool>, coordinator: &DrawCoordinator) {

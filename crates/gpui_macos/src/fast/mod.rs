@@ -9,5 +9,8 @@
 
 pub(crate) mod composition;
 pub(crate) mod frame_constraint;
+pub(crate) mod keyboard_mapper;
+pub(crate) mod platform;
 pub(crate) mod scale_override;
 pub(crate) mod test_active;
+pub(crate) mod window_methods;

@@ -296,18 +296,9 @@ impl WindowsPlatform {
 
     #[inline]
     fn post_message(&self, message: u32, wparam: WPARAM, lparam: LPARAM) {
-        self.raw_window_handles
-            .read()
-            .iter()
-            .for_each(|handle| unsafe {
-                // A window that was closed but is not yet untracked is gone,
-                // which is expected and not worth an error.
-                if let Err(error) = PostMessageW(Some(handle.as_raw()), message, wparam, lparam) {
-                    if error.code() != HRESULT::from_win32(ERROR_INVALID_WINDOW_HANDLE.0) {
-                        log::error!("{error:#}");
-                    }
-                }
-            });
+        self.raw_window_handles.read().iter().for_each(|handle| {
+            crate::fast::frame_schedule::post_to_window(handle.as_raw(), message, wparam, lparam)
+        });
     }
 
     fn generate_creation_info(&self) -> WindowCreationInfo {
@@ -486,14 +477,6 @@ impl WindowsPlatform {
                             continue;
                         }
                         unsafe {
-                            // A window that has been destroyed but whose
-                            // `WM_GPUI_CLOSE_ONE_WINDOW` has not been processed
-                            // yet is still in this list. `IsWindowVisible`,
-                            // `IsIconic` and `RedrawWindow` all fail on it, and
-                            // every failure logs at ERROR once per frame.
-                            if !IsWindow(Some(hwnd.as_raw())).as_bool() {
-                                continue;
-                            }
                             if let Some(signal_at) = signal_at {
                                 if IsWindowVisible(hwnd.as_raw()).as_bool()
                                     && !IsIconic(hwnd.as_raw()).as_bool()
@@ -507,8 +490,7 @@ impl WindowsPlatform {
                             RedrawWindow(Some(hwnd.as_raw()), None, None, RDW_INVALIDATE)
                                 .ok()
                                 .log_err();
-                            #[cfg(test)]
-                            crate::fast::native_tests::paint_invalidated(hwnd.as_raw());
+                            crate::fast::test_hooks::paint_invalidated(hwnd.as_raw());
                         }
                     }
                 }
@@ -1328,17 +1310,7 @@ impl WindowsPlatformInner {
             return false;
         };
         let mut lock = all_windows.write();
-        // The window may already be gone from the tracked list: a close can be
-        // requested twice (the close hook and `Window::remove_window`), and the
-        // second `WM_GPUI_CLOSE_ONE_WINDOW` arrives after the first removed the
-        // entry. `position()` then returns `None`, and the old `unwrap()` panicked
-        // inside the window procedure.
-        if let Some(index) = lock
-            .iter()
-            .position(|handle| handle.as_raw() == target_window)
-        {
-            lock.remove(index);
-        }
+        crate::fast::frame_schedule::untrack(&mut lock, |handle| handle.as_raw() == target_window);
 
         lock.is_empty()
     }
@@ -1749,8 +1721,7 @@ fn check_device_lost(device: &ID3D11Device) -> bool {
     match device_state {
         Ok(_) => false,
         Err(err) => {
-            #[cfg(test)]
-            crate::fast::native_tests::device_removed(err.code().0);
+            crate::fast::test_hooks::device_removed(err.code().0);
             log::error!("DirectX device lost detected: {:?}", err);
             true
         }
@@ -1806,8 +1777,7 @@ fn handle_gpu_device_lost(
     validation_number: usize,
     all_windows: &std::sync::Weak<RwLock<SmallVec<[TrackedWindow; 4]>>>,
 ) -> Result<()> {
-    #[cfg(test)]
-    crate::fast::native_tests::recovery_started();
+    crate::fast::test_hooks::recovery_started();
     // Here we wait a bit to ensure the system has time to recover from the device lost state.
     // If we don't wait, the final drawing result will be blank.
     std::thread::sleep(std::time::Duration::from_millis(350));
@@ -1829,8 +1799,7 @@ fn handle_gpu_device_lost(
 
     if let Some(all_windows) = all_windows.upgrade() {
         for window in all_windows.read().iter() {
-            #[cfg(test)]
-            crate::fast::native_tests::recovery_locked();
+            crate::fast::test_hooks::recovery_locked();
             unsafe {
                 SendMessageW(
                     window.as_raw(),
@@ -1852,8 +1821,7 @@ fn handle_gpu_device_lost(
             }
         }
     }
-    #[cfg(test)]
-    crate::fast::native_tests::recovery_finished();
+    crate::fast::test_hooks::recovery_finished();
     Ok(())
 }
 

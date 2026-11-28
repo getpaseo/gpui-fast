@@ -166,7 +166,7 @@ pub(crate) fn decide(
     // Tiles are rasterized and composited in untransformed space.
     if !super::active(window, cx)
         || window.fast_layers.painting.is_some()
-        || window.transformation != crate::TransformationMatrix::unit()
+        || window.fast_transformation != crate::TransformationMatrix::unit()
         || window
             .next_frame
             .scene

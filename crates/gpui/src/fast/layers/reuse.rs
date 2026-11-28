@@ -81,7 +81,7 @@ pub(crate) fn carry_prepaint_records(
     window: &mut Window,
     range: &Range<PrepaintStateIndex>,
     hitboxes: &[Hitbox],
-    hitbox_transforms: &crate::window::HitboxTransforms,
+    hitbox_transforms: &crate::fast::hitbox_transforms::HitboxTransforms,
     a11y: Option<&crate::fast::a11y::A11yStretch>,
     delta: Point<Pixels>,
     viewport: Bounds<Pixels>,

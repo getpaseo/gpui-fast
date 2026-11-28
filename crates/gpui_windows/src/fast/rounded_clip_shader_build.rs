@@ -1,5 +1,7 @@
 //! Both debug runtime compilation and release FXC compilation consume the
-//! same generated, self-contained shader. Upstream HLSL stays unchanged.
+//! same generated, self-contained shader. Upstream's `shaders.hlsl` stays
+//! unchanged; gpui-fast's rewrite of it is `fast/shaders.hlsl`, which this
+//! reads in its place.
 
 use std::path::{Path, PathBuf};
 
@@ -12,7 +14,7 @@ pub fn stage() {
         return;
     }
     let root = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
-    let shader_path = root.join("src/shaders.hlsl");
+    let shader_path = root.join("src/fast/shaders.hlsl");
     let alpha_path = root.join("src/alpha_correction.hlsl");
     println!("cargo:rerun-if-changed={}", shader_path.display());
     println!("cargo:rerun-if-changed={}", alpha_path.display());

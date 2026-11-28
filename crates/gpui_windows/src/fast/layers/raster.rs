@@ -118,7 +118,11 @@ pub(crate) fn rasterize_groups(
                 Some(slice::from_ref(&target.globals.batch_params_buffer)),
             );
         }
-        target.globals.bind_transforms(context, &sub.transforms)?;
+        crate::fast::transforms::Buffers::bind(
+            &target.globals.fast_transforms,
+            context,
+            &sub.transforms,
+        )?;
         upload(target, pipelines, sub)?;
         let group_target = Target {
             device: target.device,

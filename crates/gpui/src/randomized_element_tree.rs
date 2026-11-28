@@ -1655,7 +1655,7 @@ fn random_opacity(rng: &mut StdRng) -> f32 {
 mod tests {
     use super::*;
     use crate::{
-        AnyWindowHandle, Background, BorderStyle, Bounds, ClipMask, Corners, Edges, Pixels,
+        AnyWindowHandle, Background, BorderStyle, Bounds, Corners, Edges, Pixels,
         ScaledPixels, Size, TestAppContext, size,
     };
     use proptest::prelude::*;
@@ -1700,7 +1700,10 @@ mod tests {
                         sprite.bounds,
                         sprite.content_mask,
                         sprite.color,
-                        scene.transforms.entries()[sprite.transform_index as usize]
+                        crate::fast::misc::primitive_fields::sprite_transformation(
+                            scene,
+                            sprite.transform_index
+                        )
                     )
                 }))
                 .chain(scene.subpixel_sprites.iter().map(|sprite| {
@@ -1710,7 +1713,10 @@ mod tests {
                         sprite.bounds,
                         sprite.content_mask,
                         sprite.color,
-                        scene.transforms.entries()[sprite.transform_index as usize]
+                        crate::fast::misc::primitive_fields::sprite_transformation(
+                            scene,
+                            sprite.transform_index
+                        )
                     )
                 }))
                 .chain(scene.polychrome_sprites.iter().map(|sprite| {
@@ -1747,7 +1753,7 @@ mod tests {
         order: u32,
         border_style: BorderStyle,
         bounds: Bounds<ScaledPixels>,
-        content_mask: ClipMask<ScaledPixels>,
+        content_mask: crate::fast::misc::primitive_fields::Mask,
         background: Background,
         border_color: Hsla,
         corner_radii: Corners<ScaledPixels>,
@@ -1758,7 +1764,7 @@ mod tests {
         fn from(quad: &crate::Quad) -> Self {
             Self {
                 order: quad.order,
-                border_style: quad.border_style(),
+                border_style: crate::fast::misc::primitive_fields::quad_border_style(quad),
                 bounds: quad.bounds,
                 content_mask: quad.content_mask,
                 background: quad.background,

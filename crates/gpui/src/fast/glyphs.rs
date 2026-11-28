@@ -16,9 +16,13 @@ use std::borrow::Cow;
 /// and `fract`, which mirror around zero; a glyph painted above or left of
 /// the window (a scroll layer's overscan) would then land on a different
 /// pixel or variant than the same glyph painted once scrolled into view.
-pub(crate) fn quantize_origin(origin: Point<ScaledPixels>) -> (Point<ScaledPixels>, Point<u8>) {
-    let (x, variant_x) = quantize_axis(origin.x.0, SUBPIXEL_VARIANTS_X);
-    let (y, variant_y) = quantize_axis(origin.y.0, SUBPIXEL_VARIANTS_Y);
+pub(crate) fn quantize_origin(
+    origin: Point<ScaledPixels>,
+    variants_x: u8,
+    variants_y: u8,
+) -> (Point<ScaledPixels>, Point<u8>) {
+    let (x, variant_x) = quantize_axis(origin.x.0, variants_x);
+    let (y, variant_y) = quantize_axis(origin.y.0, variants_y);
     (
         Point::new(ScaledPixels(x), ScaledPixels(y)),
         Point::new(variant_x, variant_y),
@@ -166,7 +170,7 @@ impl Window {
         let scale_factor = self.scale_factor();
         let glyph_origin = origin.scale(scale_factor);
 
-        let (integer_origin, subpixel_variant) = quantize_origin(glyph_origin);
+        let (integer_origin, subpixel_variant) = quantize_origin(glyph_origin, SUBPIXEL_VARIANTS_X, SUBPIXEL_VARIANTS_Y);
         let GlyphRunRendering {
             subpixel_rendering,
             dilation,

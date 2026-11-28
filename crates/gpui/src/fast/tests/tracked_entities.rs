@@ -96,12 +96,7 @@ fn recording_draws_leaves_the_maps_as_upstream_does() {
                 mask = 0;
             }
             let drawn = subset(&entities, mask);
-            crate::fast::tracked_entities::record_entities_accessed(
-                cx,
-                fast,
-                fast_invalidator.clone(),
-                &drawn,
-            );
+            cx.record_entities_accessed(fast, fast_invalidator.clone(), &drawn);
             upstream_record(cx, upstream, upstream_invalidator.clone(), &drawn);
 
             assert_eq!(cx.tracked_entities[&fast.id], drawn, "draw {draw}");
@@ -136,12 +131,7 @@ fn notifying_follows_the_entities_a_window_draws() {
     cx.update(|cx| {
         let record = |cx: &mut App, drawn: &[EntityId]| {
             let drawn = drawn.iter().copied().collect();
-            crate::fast::tracked_entities::record_entities_accessed(
-                cx,
-                window,
-                invalidator.clone(),
-                &drawn,
-            );
+            cx.record_entities_accessed(window, invalidator.clone(), &drawn);
         };
         let reaches_window = |cx: &mut App, entity: EntityId| {
             invalidator.inner.borrow_mut().dirty_views.clear();
@@ -182,12 +172,7 @@ fn tracked_entities_bench() {
                 start.elapsed()
             };
             let fast_time = time(cx, &|cx| {
-                crate::fast::tracked_entities::record_entities_accessed(
-                    cx,
-                    fast,
-                    fast_invalidator.clone(),
-                    &drawn,
-                )
+                cx.record_entities_accessed(fast, fast_invalidator.clone(), &drawn)
             });
             let upstream_time = time(cx, &|cx| {
                 upstream_record(cx, upstream, upstream_invalidator.clone(), &drawn)

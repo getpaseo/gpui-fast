@@ -948,7 +948,7 @@ impl Window {
         !crate::fast::layers::paint::inside_layer(self)
             && context.bounds == bounds
             && context.opacity == self.element_opacity
-            && context.transformation == self.transformation
+            && context.transformation == self.fast_transformation
             && context.content_mask == self.clip_mask()
             && context.text_style == self.text_style()
             && context.composition_surface == crate::fast::composition::input_surface(self)
@@ -1347,7 +1347,7 @@ impl Window {
             content_mask: self.clip_mask(),
             text_style: self.text_style(),
             opacity: self.element_opacity,
-            transformation: self.transformation,
+            transformation: self.fast_transformation,
         };
         let inherited = match &self.retained_state.last_inherited {
             Some(last) if **last == inherited => last.clone(),

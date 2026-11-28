@@ -63,7 +63,7 @@ pub trait Styled: Sized {
 
     /// Clips hidden overflow to the element's rounded corners as well as its rectangle.
     fn overflow_clips_corners(mut self) -> Self {
-        self.style().overflow_clips_corners = Some(true);
+        crate::fast::rounded_clip::clip_corners(self.style());
         self
     }
 

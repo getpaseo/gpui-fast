@@ -11,7 +11,6 @@ use wgpu::TextureFormat;
 
 #[derive(Clone)]
 pub struct WgpuContext {
-    pub(crate) fast_dynamic_textures: crate::fast::dynamic_textures::TextureStore,
     pub instance: wgpu::Instance,
     pub adapter: wgpu::Adapter,
     pub device: Arc<wgpu::Device>,
@@ -208,8 +207,8 @@ impl WgpuContext {
         not(target_family = "wasm"),
         any(test, feature = "bench-support", feature = "test-support")
     ))]
-    pub(crate) fn create_headless() -> anyhow::Result<(Self, wgpu::TextureFormat)> {
-        let instance = crate::fast::rounded_clip::headless_instance();
+    fn create_headless() -> anyhow::Result<(Self, wgpu::TextureFormat)> {
+        let instance = Self::instance(None);
         let device_id_filter = Self::device_id_filter();
         let (adapter, device, queue, dual_source_blending, color_texture_format, target_format) =
             gpui::block_on(async {
@@ -294,7 +293,7 @@ impl WgpuContext {
     }
 
     #[cfg(not(target_family = "wasm"))]
-    pub(crate) fn from_native_adapter_and_device(
+    fn from_native_adapter_and_device(
         instance: wgpu::Instance,
         adapter: wgpu::Adapter,
         device: wgpu::Device,
@@ -320,12 +319,11 @@ impl WgpuContext {
             dual_source_blending,
             color_texture_format,
             errors,
-            fast_dynamic_textures: crate::fast::dynamic_textures::TextureStore::default(),
         }
     }
 
     #[cfg(not(target_family = "wasm"))]
-    pub(crate) fn device_id_filter() -> Option<u32> {
+    fn device_id_filter() -> Option<u32> {
         match std::env::var("ZED_DEVICE_ID") {
             Ok(value) => parse_pci_id(&value)
                 .context("Failed to parse device ID from `ZED_DEVICE_ID` environment variable")
@@ -420,12 +418,11 @@ impl WgpuContext {
             dual_source_blending,
             color_texture_format,
             errors,
-            fast_dynamic_textures: crate::fast::dynamic_textures::TextureStore::default(),
         };
         Ok(PreparedWebGraphics { context, surface })
     }
 
-    pub(crate) async fn create_device(
+    async fn create_device(
         adapter: &wgpu::Adapter,
     ) -> anyhow::Result<(wgpu::Device, wgpu::Queue, bool, TextureFormat)> {
         let dual_source_blending = adapter
@@ -458,26 +455,18 @@ impl WgpuContext {
             .using_resolution(adapter.limits())
             .using_alignment(adapter.limits());
 
-        let descriptor = wgpu::DeviceDescriptor {
-            label: Some("gpui_device"),
-            required_features,
-            required_limits,
-            memory_hints: wgpu::MemoryHints::MemoryUsage,
-            trace: wgpu::Trace::Off,
-            experimental_features: wgpu::ExperimentalFeatures::disabled(),
-            default_queue: wgpu::QueueDescriptor::default(),
-        };
-        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-        let opened = Self::open_vulkan_device_for_dmabuf(adapter, &descriptor);
-        #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
-        let opened: Option<anyhow::Result<(wgpu::Device, wgpu::Queue)>> = None;
-        let (device, queue) = match opened {
-            Some(opened) => opened?,
-            None => adapter
-                .request_device(&descriptor)
-                .await
-                .map_err(|e| anyhow::anyhow!("Failed to create wgpu device: {e}"))?,
-        };
+        let (device, queue) = adapter
+            .request_device(&wgpu::DeviceDescriptor {
+                label: Some("gpui_device"),
+                required_features,
+                required_limits,
+                memory_hints: wgpu::MemoryHints::MemoryUsage,
+                trace: wgpu::Trace::Off,
+                experimental_features: wgpu::ExperimentalFeatures::disabled(),
+                default_queue: wgpu::QueueDescriptor::default(),
+            })
+            .await
+            .map_err(|e| anyhow::anyhow!("Failed to create wgpu device: {e}"))?;
 
         Ok((
             device,
@@ -487,91 +476,10 @@ impl WgpuContext {
         ))
     }
 
-    /// Opens the device through wgpu-hal on a Vulkan adapter that can import
-    /// dma-bufs, adding `VK_EXT_image_drm_format_modifier` to the extensions
-    /// wgpu enables. wgpu has no use for the extension itself, but without it
-    /// `VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT` images are not backed by the
-    /// modifier's memory layout (Mesa falls back to an optimal layout), so an
-    /// imported dma-buf reads sheared pixels (`crate::dmabuf`).
-    ///
-    /// `None` when the adapter is not Vulkan or lacks the extension: the
-    /// caller then opens the device as wgpu does.
-    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-    fn open_vulkan_device_for_dmabuf(
-        adapter: &wgpu::Adapter,
-        descriptor: &wgpu::DeviceDescriptor<'_>,
-    ) -> Option<anyhow::Result<(wgpu::Device, wgpu::Queue)>> {
-        use wgpu::hal::api::Vulkan;
-
-        let extension = ash::ext::image_drm_format_modifier::NAME;
-        // SAFETY: the guard is only read from, and dropped before the device
-        // is wrapped below.
-        let hal_adapter = unsafe { adapter.as_hal::<Vulkan>() }?;
-        if !hal_adapter
-            .physical_device_capabilities()
-            .supports_extension(extension)
-        {
-            return None;
-        }
-
-        // `request_device` checks these before opening the device; opening it
-        // through wgpu-hal skips them.
-        let supported_features = adapter.features();
-        if !supported_features.contains(descriptor.required_features) {
-            return Some(Err(anyhow::anyhow!(
-                "Failed to create wgpu device: unsupported features {:?}",
-                descriptor.required_features - supported_features
-            )));
-        }
-        if !descriptor.required_limits.check_limits(&adapter.limits()) {
-            return Some(Err(anyhow::anyhow!(
-                "Failed to create wgpu device: limits exceed the adapter's"
-            )));
-        }
-
-        // SAFETY: the features and limits are the adapter's own (checked
-        // above), and the callback only adds an extension the physical device
-        // supports.
-        let opened = unsafe {
-            hal_adapter.open_with_callback(
-                descriptor.required_features,
-                &descriptor.required_limits,
-                &descriptor.memory_hints,
-                Some(Box::new(move |args| {
-                    if !args.extensions.contains(&extension) {
-                        args.extensions.push(extension);
-                    }
-                })),
-            )
-        };
-        drop(hal_adapter);
-        let opened = match opened {
-            Ok(opened) => opened,
-            Err(error) => {
-                return Some(Err(anyhow::anyhow!(
-                    "Failed to create wgpu device: {error}"
-                )));
-            }
-        };
-        // SAFETY: the device was opened from this adapter with exactly the
-        // descriptor's features.
-        let wrapped = unsafe { adapter.create_device_from_hal(opened, descriptor) }
-            .map_err(|e| anyhow::anyhow!("Failed to create wgpu device: {e}"));
-        Some(wrapped)
-    }
-
     #[cfg(not(target_family = "wasm"))]
     pub fn instance(display: Option<Box<dyn wgpu::wgt::WgpuHasDisplayHandle>>) -> wgpu::Instance {
-        Self::instance_for(wgpu::Backends::VULKAN | wgpu::Backends::GL, display)
-    }
-
-    #[cfg(not(target_family = "wasm"))]
-    pub(crate) fn instance_for(
-        backends: wgpu::Backends,
-        display: Option<Box<dyn wgpu::wgt::WgpuHasDisplayHandle>>,
-    ) -> wgpu::Instance {
         wgpu::Instance::new(wgpu::InstanceDescriptor {
-            backends,
+            backends: wgpu::Backends::VULKAN | wgpu::Backends::GL,
             flags: wgpu::InstanceFlags::default(),
             backend_options: wgpu::BackendOptions::default(),
             memory_budget_thresholds: wgpu::MemoryBudgetThresholds::default(),
@@ -740,7 +648,7 @@ impl WgpuContext {
     /// Try to use an adapter with a surface by creating a device and testing configuration.
     /// Returns the device and queue if successful, allowing them to be reused.
     #[cfg(not(target_family = "wasm"))]
-    pub(crate) async fn try_adapter_with_surface(
+    async fn try_adapter_with_surface(
         adapter: &wgpu::Adapter,
         surface: &wgpu::Surface<'_>,
         config: &WgpuSurfaceConfig,

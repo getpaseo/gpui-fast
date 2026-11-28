@@ -3,7 +3,7 @@
 //! infinitely triggering new frames).
 
 use crate::{
-    BorderStyle, Bounds, ClipMask, Corners, Edges, Hsla, Pixels, Quad, ScaledPixels, Scene,
+    Bounds, Corners, Edges, Hsla, Pixels, Quad, ScaledPixels, Scene,
     Size, point, rgba, size, transparent_black,
 };
 use std::{collections::VecDeque, time::Duration};
@@ -109,10 +109,7 @@ impl DebugFrameOverlay {
         let panel_left = viewport.width.0 - panel_width - cell * PANEL_MARGIN;
         let panel_top = cell * PANEL_MARGIN;
 
-        let content_mask = ClipMask::new(Bounds {
-            origin: point(ScaledPixels(0.), ScaledPixels(0.)),
-            size: viewport,
-        });
+        let content_mask = crate::fast::misc::debug_overlay::viewport_mask(viewport);
 
         scene.insert_primitive(solid_quad(
             scaled_bounds(panel_left, panel_top, panel_width, panel_height),
@@ -211,15 +208,12 @@ fn scaled_bounds(left: f32, top: f32, width: f32, height: f32) -> Bounds<ScaledP
 
 fn solid_quad(
     bounds: Bounds<ScaledPixels>,
-    content_mask: &ClipMask<ScaledPixels>,
+    content_mask: &crate::fast::misc::debug_overlay::Mask,
     color: Hsla,
 ) -> Quad {
     Quad {
         order: 0,
-        border_style_and_transform: Quad::pack_border_style(
-            BorderStyle::Solid,
-            crate::TransformIndex::IDENTITY,
-        ),
+        border_style_and_transform: crate::fast::misc::debug_overlay::solid_border_style(),
         bounds,
         content_mask: *content_mask,
         background: color.into(),

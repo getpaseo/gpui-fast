@@ -40,8 +40,9 @@ use crate::{
 };
 use std::{
     any::Any,
-    fmt::{self, Display},
+    fmt::{self, Debug, Display},
     mem, panic,
+    sync::Arc,
 };
 
 /// Implemented by types that participate in laying out and painting the contents of a window.
@@ -217,8 +218,8 @@ pub trait ParentElement {
 /// so on a deep tree the hashing alone was a visible share of a frame.
 #[derive(Clone, Debug)]
 pub struct GlobalElementId {
-    pub(crate) path: crate::fast::global_id::Path,
-    pub(crate) hash: u64,
+    ids: Arc<[ElementId]>,
+    hash: u64,
 }
 
 /// The hash of an empty id path; every path hash is folded from it with
@@ -236,7 +237,17 @@ pub(crate) fn extend_path_hash(prefix: u64, id: &ElementId) -> u64 {
 
 impl GlobalElementId {
     pub(crate) fn new(ids: &[ElementId]) -> Self {
-        crate::fast::global_id::Path::from_ids(ids)
+        let hash = ids.iter().fold(EMPTY_PATH_HASH, extend_path_hash);
+        Self::with_hash(ids, hash)
+    }
+
+    /// `ids` with its hash already known, as the window's id stack keeps it.
+    pub(crate) fn with_hash(ids: &[ElementId], hash: u64) -> Self {
+        debug_assert_eq!(hash, ids.iter().fold(EMPTY_PATH_HASH, extend_path_hash));
+        Self {
+            ids: Arc::from(ids),
+            hash,
+        }
     }
 
     pub(crate) fn accesskit_node_id(&self) -> accesskit::NodeId {
@@ -250,9 +261,17 @@ impl Default for GlobalElementId {
     }
 }
 
+impl std::ops::Deref for GlobalElementId {
+    type Target = [ElementId];
+
+    fn deref(&self) -> &Self::Target {
+        &self.ids
+    }
+}
+
 impl PartialEq for GlobalElementId {
     fn eq(&self, other: &Self) -> bool {
-        crate::fast::global_id::Path::same(self, other)
+        self.hash == other.hash && (Arc::ptr_eq(&self.ids, &other.ids) || self.ids == other.ids)
     }
 }
 
@@ -266,14 +285,18 @@ impl std::hash::Hash for GlobalElementId {
 
 impl Display for GlobalElementId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        crate::fast::global_id::Path::display(self, f)
+        for (i, element_id) in self.ids.iter().enumerate() {
+            if i > 0 {
+                write!(f, ".")?;
+            }
+            write!(f, "{}", element_id)?;
+        }
+        Ok(())
     }
 }
 
-pub(crate) trait ElementObject {
+trait ElementObject {
     fn inner_element(&mut self) -> &mut dyn Any;
-
-    fn fast_element_id(&self) -> Option<ElementId>;
 
     fn request_layout(&mut self, window: &mut Window, cx: &mut App) -> LayoutId;
 
@@ -302,14 +325,12 @@ enum ElementDrawPhase<RequestLayoutState, PrepaintState> {
     Start,
     RequestLayout {
         layout_id: LayoutId,
-        fast_layout_key: u64,
         global_id: Option<GlobalElementId>,
         inspector_id: Option<InspectorElementId>,
         request_layout: RequestLayoutState,
     },
     LayoutComputed {
         layout_id: LayoutId,
-        fast_layout_key: u64,
         global_id: Option<GlobalElementId>,
         inspector_id: Option<InspectorElementId>,
         available_space: Size<AvailableSpace>,
@@ -338,10 +359,10 @@ impl<E: Element> Drawable<E> {
     fn request_layout(&mut self, window: &mut Window, cx: &mut App) -> LayoutId {
         match mem::take(&mut self.phase) {
             ElementDrawPhase::Start => {
-                let element_id = self.element.id();
-                let fast_layout_key =
-                    crate::fast::layout_key::push_layout_key(window, element_id.as_ref());
-                let global_id = element_id.map(|element_id| prepare_element_id(element_id, window));
+                let global_id = self
+                    .element
+                    .id()
+                    .map(|element_id| prepare_element_id(element_id, window));
 
                 let inspector_id;
                 #[cfg(any(feature = "inspector", debug_assertions))]
@@ -369,11 +390,9 @@ impl<E: Element> Drawable<E> {
                 if global_id.is_some() {
                     window.element_id_stack.pop();
                 }
-                crate::fast::layout_key::pop_layout_key(window);
 
                 self.phase = ElementDrawPhase::RequestLayout {
                     layout_id,
-                    fast_layout_key,
                     global_id,
                     inspector_id,
                     request_layout,
@@ -388,14 +407,12 @@ impl<E: Element> Drawable<E> {
         match mem::take(&mut self.phase) {
             ElementDrawPhase::RequestLayout {
                 layout_id,
-                fast_layout_key,
                 global_id,
                 inspector_id,
                 mut request_layout,
             }
             | ElementDrawPhase::LayoutComputed {
                 layout_id,
-                fast_layout_key,
                 global_id,
                 inspector_id,
                 mut request_layout,
@@ -403,10 +420,7 @@ impl<E: Element> Drawable<E> {
             } => {
                 if let Some(element_id) = self.element.id() {
                     window.element_id_stack.push(element_id);
-                    debug_assert!(crate::fast::global_id::Path::is(
-                        global_id.as_ref().unwrap(),
-                        &window.element_id_stack
-                    ));
+                    debug_assert_eq!(&**global_id.as_ref().unwrap(), &*window.element_id_stack);
                 }
 
                 let bounds = window.layout_bounds(layout_id);
@@ -424,9 +438,6 @@ impl<E: Element> Drawable<E> {
                                 y1: ((bounds.origin.y.0 + bounds.size.height.0) * scale) as f64,
                             });
                             self.element.write_a11y_info(&mut node);
-                            if window.a11y.nodes.in_scroll_view() {
-                                node.add_action(accesskit::Action::ScrollIntoView);
-                            }
                             window.a11y.node_bounds.insert(node_id, bounds);
                             pushed_a11y_node = window.a11y.nodes.push(node_id, node);
                             #[cfg(debug_assertions)]
@@ -452,7 +463,6 @@ impl<E: Element> Drawable<E> {
                 }
 
                 let node_id = window.next_frame.dispatch_tree.push_node();
-                let scope = crate::fast::layout_key::enter_prepaint_scope(window, fast_layout_key);
                 let mut prepaint = self.element.prepaint(
                     global_id.as_ref(),
                     inspector_id.as_ref(),
@@ -461,7 +471,6 @@ impl<E: Element> Drawable<E> {
                     window,
                     cx,
                 );
-                crate::fast::layout_key::exit_prepaint_scope(window, scope);
                 window.next_frame.dispatch_tree.pop_node();
 
                 if pushed_a11y_node {
@@ -486,7 +495,6 @@ impl<E: Element> Drawable<E> {
                         }
                         self.element
                             .a11y_synthetic_children(&mut prepaint, &mut builder);
-                        crate::fast::a11y::finish_synthetic_children(builder);
                     }
                     window.a11y.nodes.pop();
                 }
@@ -525,10 +533,7 @@ impl<E: Element> Drawable<E> {
             } => {
                 if let Some(element_id) = self.element.id() {
                     window.element_id_stack.push(element_id);
-                    debug_assert!(crate::fast::global_id::Path::is(
-                        global_id.as_ref().unwrap(),
-                        &window.element_id_stack
-                    ));
+                    debug_assert_eq!(&**global_id.as_ref().unwrap(), &*window.element_id_stack);
                 }
 
                 window.next_frame.dispatch_tree.set_active_node(node_id);
@@ -566,7 +571,6 @@ impl<E: Element> Drawable<E> {
         let layout_id = match mem::take(&mut self.phase) {
             ElementDrawPhase::RequestLayout {
                 layout_id,
-                fast_layout_key,
                 global_id,
                 inspector_id,
                 request_layout,
@@ -574,7 +578,6 @@ impl<E: Element> Drawable<E> {
                 window.compute_layout(layout_id, available_space, cx);
                 self.phase = ElementDrawPhase::LayoutComputed {
                     layout_id,
-                    fast_layout_key,
                     global_id,
                     inspector_id,
                     available_space,
@@ -584,7 +587,6 @@ impl<E: Element> Drawable<E> {
             }
             ElementDrawPhase::LayoutComputed {
                 layout_id,
-                fast_layout_key,
                 global_id,
                 inspector_id,
                 available_space: prev_available_space,
@@ -595,7 +597,6 @@ impl<E: Element> Drawable<E> {
                 }
                 self.phase = ElementDrawPhase::LayoutComputed {
                     layout_id,
-                    fast_layout_key,
                     global_id,
                     inspector_id,
                     available_space,
@@ -617,10 +618,6 @@ where
 {
     fn inner_element(&mut self) -> &mut dyn Any {
         &mut self.element
-    }
-
-    fn fast_element_id(&self) -> Option<ElementId> {
-        self.element.id()
     }
 
     #[inline]
@@ -650,7 +647,7 @@ where
 }
 
 /// A dynamically typed element that can be used to store any element type.
-pub struct AnyElement(pub(crate) ArenaBox<dyn ElementObject>);
+pub struct AnyElement(ArenaBox<dyn ElementObject>);
 
 impl AnyElement {
     pub(crate) fn new<E>(element: E) -> Self
@@ -859,7 +856,7 @@ impl Element for Empty {
 #[inline(never)]
 fn prepare_element_id(element_id: ElementId, window: &mut Window) -> GlobalElementId {
     window.element_id_stack.push(element_id);
-    crate::fast::global_id::current(window)
+    window.element_id_stack.global_id()
 }
 
 #[cfg(any(feature = "inspector", debug_assertions))]
@@ -869,7 +866,7 @@ fn prepare_inspector_id(
     window: &mut Window,
 ) -> InspectorElementId {
     let path = InspectorElementPath {
-        global_id: crate::fast::global_id::current(window),
+        global_id: window.element_id_stack.global_id(),
         source_location: source,
     };
     window.build_inspector_element_id(path)
@@ -906,7 +903,7 @@ mod global_element_id_tests {
         assert_ne!(a, c);
         assert_ne!(a, shallower);
         assert_ne!(fx_hash(&a), fx_hash(&c));
-        assert!(crate::fast::global_id::Path::is(&a, &path(8, 1)));
+        assert_eq!(&*a, path(8, 1).as_slice());
         assert_eq!(a.to_string(), b.to_string());
         assert_eq!(GlobalElementId::default(), GlobalElementId::new(&[]));
     }

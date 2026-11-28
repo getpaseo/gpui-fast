@@ -534,18 +534,13 @@ impl Element for UniformList {
                                 AvailableSpace::Definite(available_width),
                                 AvailableSpace::Definite(item_height),
                             );
-                            crate::fast::layout_key::layout_as_list_item(
+                            crate::fast::layers::lists::layout_and_prepaint_row(
                                 &mut item,
                                 ix,
                                 available_space,
+                                item_origin,
                                 window,
                                 cx,
-                            );
-                            crate::fast::layers::lists::prepaint_row(
-                                window,
-                                cx,
-                                ix,
-                                |window, cx| item.prepaint_at(item_origin, window, cx),
                             );
                             frame_state.items.push(item);
                         }

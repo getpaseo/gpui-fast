@@ -28,7 +28,7 @@ pub(crate) struct LayerInput {
     /// clips but not by the viewport.
     pub(crate) hitboxes: Vec<Hitbox>,
     /// The transforms of those of `hitboxes` drawn under one.
-    pub(crate) hitbox_transforms: crate::window::HitboxTransforms,
+    pub(crate) hitbox_transforms: crate::fast::hitbox_transforms::HitboxTransforms,
     /// The frame the layer's record's prepaint and paint ranges index the
     /// records of: they can be carried into the frame after it only.
     pub(crate) ranges_frame: Option<u64>,

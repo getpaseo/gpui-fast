@@ -254,7 +254,7 @@ struct Row {
     /// the row's own clips but not by the viewport.
     hitboxes: Vec<Hitbox>,
     /// The transforms of those of `hitboxes` drawn under one.
-    hitbox_transforms: crate::window::HitboxTransforms,
+    hitbox_transforms: crate::fast::hitbox_transforms::HitboxTransforms,
     /// The hovers the row was painted by.
     hovers: Vec<(HitboxId, bool)>,
     /// What prepainting the row added to the frame last drawn.
@@ -1325,6 +1325,22 @@ pub(crate) fn prepaint_row<R>(
         end_row(window, None);
     }
     result
+}
+
+/// Lays out a uniform list's row `ix` in `available_space` and prepaints it at
+/// `origin`, as [`prepaint_row`] does for the prepainting.
+pub(crate) fn layout_and_prepaint_row(
+    item: &mut AnyElement,
+    ix: usize,
+    available_space: Size<AvailableSpace>,
+    origin: Point<Pixels>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    crate::fast::layout_key::layout_as_list_item(item, ix, available_space, window, cx);
+    prepaint_row(window, cx, ix, |window, cx| {
+        item.prepaint_at(origin, window, cx)
+    });
 }
 
 /// The frame of the list whose rows are prepainting into its layer, if it
@@ -2578,6 +2594,16 @@ fn check_hovers(window: &mut Window, id: &GlobalElementId) {
 /// rendered the row for it, not at all if the layer keeps the row, into the
 /// frame otherwise. `ix` is the row, or, for a uniform list, the next row it
 /// rendered.
+/// Paints a list's item as a row of its layer.
+pub(crate) fn paint_item(
+    window: &mut Window,
+    cx: &mut App,
+    ix: usize,
+    element: &mut crate::AnyElement,
+) {
+    paint_row(window, cx, Some(ix), |window, cx| element.paint(window, cx));
+}
+
 pub(crate) fn paint_row(
     window: &mut Window,
     cx: &mut App,

@@ -953,12 +953,7 @@ impl PlatformWindow for WindowsWindow {
     fn zoom(&self) {
         unsafe {
             if IsWindowVisible(self.0.hwnd).as_bool() {
-                ShowWindowAsync(
-                    self.0.hwnd,
-                    crate::fast::zoom::command(IsZoomed(self.0.hwnd).as_bool()),
-                )
-                .ok()
-                .log_err();
+                crate::fast::zoom::toggle(self.0.hwnd);
             } else if let Some(mut status) = self.state.initial_placement.take() {
                 status.state = WindowOpenState::Maximized;
                 self.state.initial_placement.set(Some(status));
@@ -1009,15 +1004,11 @@ impl PlatformWindow for WindowsWindow {
     }
 
     fn on_hover_status_change(&self, callback: Box<dyn FnMut(bool)>) {
-        self.0
-            .state
-            .callbacks
-            .hovered_status_change
-            .set(Some(callback));
+        crate::fast::deferred_callbacks::on_hovered_status_change(self, callback);
     }
 
     fn on_resize(&self, callback: Box<dyn FnMut(Size<Pixels>, f32)>) {
-        self.state.callbacks.resize.set(Some(callback));
+        crate::fast::deferred_callbacks::on_resize(self, callback);
     }
 
     fn on_display_changed(&self, callback: Box<dyn FnMut()>) {
@@ -1025,7 +1016,7 @@ impl PlatformWindow for WindowsWindow {
     }
 
     fn on_moved(&self, callback: Box<dyn FnMut()>) {
-        self.state.callbacks.moved.set(Some(callback));
+        crate::fast::deferred_callbacks::on_moved(self, callback);
     }
 
     fn on_should_close(&self, callback: Box<dyn FnMut() -> bool>) {

@@ -1,7 +1,7 @@
 use crate::{
-    AppleActivity, AppleDispatcher, BoolExt, MacDisplay, MacKeyboardLayout, MacKeyboardMapper,
-    MacWindow, events::key_to_menu_equivalent, main_thread_marker, ns_string,
-    pasteboard::Pasteboard, renderer, set_active_window_cursor_style,
+    AppleActivity, AppleDispatcher, BoolExt, MacDisplay, MacKeyboardLayout, MacWindow,
+    events::key_to_menu_equivalent, main_thread_marker, ns_string, pasteboard::Pasteboard,
+    renderer, set_active_window_cursor_style,
 };
 use anyhow::{Context as _, anyhow};
 use block2::RcBlock;
@@ -190,10 +190,7 @@ pub(crate) struct MacPlatformState {
     finish_launching: Option<Box<dyn FnOnce()>>,
     dock_menu: Option<Retained<NSMenu>>,
     menus: Option<Vec<OwnedMenu>>,
-    /// Created on first use. `MacKeyboardLayout::new` queries the input source,
-    /// which is only needed once a key is pressed or a key equivalent is asked
-    /// for — never for the first frame.
-    keyboard_mapper: Option<Rc<MacKeyboardMapper>>,
+    keyboard_mapper: crate::fast::keyboard_mapper::LazyKeyboardMapper,
     /// Mirrors `[NSCursor setHiddenUntilMouseMoves:]` state, which AppKit doesn't expose.
     cursor_visible: Arc<AtomicBool>,
     system_notifications: crate::system_notifications::SystemNotificationState,
@@ -233,6 +230,8 @@ impl MacPlatform {
             Arc::new(gpui::NoopTextSystem::new())
         };
 
+        let keyboard_mapper = crate::fast::keyboard_mapper::LazyKeyboardMapper::new();
+
         let state = Mutex::new(MacPlatformState {
             headless,
             activation_policy: ActivationPolicy::Regular,
@@ -260,7 +259,7 @@ impl MacPlatform {
             on_system_wake: None,
             system_power_observers_registered: false,
             menus: None,
-            keyboard_mapper: None,
+            keyboard_mapper,
             cursor_visible: Arc::new(AtomicBool::new(true)),
             system_notifications: crate::system_notifications::SystemNotificationState::new(),
         });
@@ -549,12 +548,7 @@ impl Platform for MacPlatform {
             if policy == ActivationPolicy::Accessory {
                 let _: Bool = msg_send![app, setActivationPolicy: native_activation_policy(policy)];
             }
-            // Tabbing off before any window exists. `NSWindow` asks AppKit for
-            // its tab group on creation otherwise, and `tab_bar_visible` then
-            // costs a round trip; with tabbing off, `tabGroup` is nil and the
-            // query answers immediately. A window that asks for a tabbing
-            // identifier re-enables it in its own initialiser.
-            let _: () = msg_send![class!(NSWindow), setAllowsAutomaticWindowTabbing: false];
+            crate::fast::platform::disable_automatic_window_tabbing();
             let app_delegate: *mut AnyObject = msg_send![APP_DELEGATE_CLASS, new];
             let _: () = msg_send![app, setDelegate: app_delegate];
 
@@ -1131,12 +1125,7 @@ impl Platform for MacPlatform {
     }
 
     fn keyboard_mapper(&self) -> Rc<dyn PlatformKeyboardMapper> {
-        let mut lock = self.0.lock();
-        if lock.keyboard_mapper.is_none() {
-            let layout = MacKeyboardLayout::new();
-            lock.keyboard_mapper = Some(Rc::new(MacKeyboardMapper::new(layout.id())));
-        }
-        lock.keyboard_mapper.clone().expect("just created")
+        crate::fast::keyboard_mapper::LazyKeyboardMapper::get(&mut self.0.lock().keyboard_mapper)
     }
 
     fn app_path(&self) -> Result<PathBuf> {
@@ -1416,7 +1405,10 @@ extern "C-unwind" fn on_keyboard_layout_change(this: &AnyObject, _: Sel, _: *mut
     let platform = unsafe { get_mac_platform(this) };
     let mut lock = platform.0.lock();
     let keyboard_layout = MacKeyboardLayout::new();
-    lock.keyboard_mapper = Some(Rc::new(MacKeyboardMapper::new(keyboard_layout.id())));
+    crate::fast::keyboard_mapper::LazyKeyboardMapper::reset(
+        &mut lock.keyboard_mapper,
+        &keyboard_layout,
+    );
     if let Some(mut callback) = lock.on_keyboard_layout_change.take() {
         drop(lock);
         callback();

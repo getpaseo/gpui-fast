@@ -1730,7 +1730,10 @@ mod tests {
             assert_eq!(actual.thickness, expected.thickness);
             assert_eq!(actual.wavy, expected.wavy);
             assert_eq!(actual.order, expected.order);
-            assert_eq!(actual.transform_index, expected.transform_index);
+            assert_eq!(
+                crate::fast::misc::primitive_fields::underline_transform_index(actual),
+                crate::fast::misc::primitive_fields::underline_transform_index(expected)
+            );
         }
     }
 

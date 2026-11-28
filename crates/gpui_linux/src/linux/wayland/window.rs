@@ -7,7 +7,6 @@ use std::{
     time::Instant,
 };
 
-use anyhow::Context as _;
 use calloop::ping::Ping;
 use collections::{FxHashMap, HashMap};
 use futures::channel::oneshot::Receiver;
@@ -1988,6 +1987,10 @@ impl PlatformWindow for WaylandWindow {
         self.0.callbacks.borrow_mut().request_frame = Some(callback);
     }
 
+    fn draw_composed(&self, scene: gpui::ComposedScene<'_>) {
+        crate::fast::composition::wayland::draw_composed(self, scene)
+    }
+
     fn on_input(&self, callback: Box<dyn FnMut(PlatformInput) -> gpui::DispatchEventResult>) {
         self.0.callbacks.borrow_mut().input = Some(callback);
     }
@@ -1996,12 +1999,20 @@ impl PlatformWindow for WaylandWindow {
         self.0.callbacks.borrow_mut().active_status_change = Some(callback);
     }
 
+    fn enable_window_composition(&self) -> anyhow::Result<()> {
+        crate::fast::composition::wayland::enable_window_composition(self)
+    }
+
     fn on_visibility_change(&self, callback: Box<dyn FnMut(WindowVisibility)>) {
         self.0.callbacks.borrow_mut().visibility_change = Some(callback);
     }
 
     fn on_hover_status_change(&self, callback: Box<dyn FnMut(bool)>) {
         self.0.callbacks.borrow_mut().hover_status_change = Some(callback);
+    }
+
+    fn create_native_surface(&self) -> anyhow::Result<Rc<dyn gpui::PlatformSurfaceAttachment>> {
+        crate::fast::composition::wayland::create_native_surface(self)
     }
 
     fn on_resize(&self, callback: Box<dyn FnMut(Size<Pixels>, f32)>) {
@@ -2014,6 +2025,13 @@ impl PlatformWindow for WaylandWindow {
 
     fn on_display_changed(&self, callback: Box<dyn FnMut()>) {
         self.0.callbacks.borrow_mut().display_changed = Some(callback);
+    }
+
+    fn set_composition_order(
+        &self,
+        fast_surfaces: &[gpui::PlatformCompositionSurface],
+    ) -> anyhow::Result<()> {
+        crate::fast::composition::wayland::set_composition_order(self, fast_surfaces)
     }
 
     fn on_should_close(&self, callback: Box<dyn FnMut() -> bool>) {
@@ -2089,32 +2107,7 @@ impl PlatformWindow for WaylandWindow {
 
     #[cfg(any(test, feature = "test-support"))]
     fn render_to_image(&self, scene: &Scene) -> anyhow::Result<image::RgbaImage> {
-        let mut state = self.borrow_mut();
-        let state = &mut *state;
-        let renderer = state
-            .renderer
-            .as_mut()
-            .ok_or_else(|| anyhow::anyhow!("the window has no renderer"))?;
-        renderer.render_to_image(scene)
-    }
-
-    fn draw_composed(&self, scene: gpui::ComposedScene<'_>) {
-        crate::fast::composition::wayland::draw_composed(self, scene)
-    }
-
-    fn enable_window_composition(&self) -> anyhow::Result<()> {
-        crate::fast::composition::wayland::enable_window_composition(self)
-    }
-
-    fn create_native_surface(&self) -> anyhow::Result<Rc<dyn gpui::PlatformSurfaceAttachment>> {
-        crate::fast::composition::wayland::create_native_surface(self)
-    }
-
-    fn set_composition_order(
-        &self,
-        fast_surfaces: &[gpui::PlatformCompositionSurface],
-    ) -> anyhow::Result<()> {
-        crate::fast::composition::wayland::set_composition_order(self, fast_surfaces)
+        crate::fast::gpu_resources::render_to_image(&self.0.state, scene)
     }
 
     fn schedule_frame(&self) {
@@ -2285,46 +2278,20 @@ impl PlatformWindow for WaylandWindow {
         state.client.update_ime_position(bounds);
     }
 
-    fn gpu_specs(&self) -> Option<GpuSpecs> {
-        self.borrow().renderer.as_ref()?.gpu_specs()
-    }
-
     fn external_texture_from_rgba(
         &mut self,
         size: Size<u32>,
         bgra: &[u8],
     ) -> anyhow::Result<gpui::ExternalTexture> {
-        let state = self.borrow();
-        let renderer = state
-            .renderer
-            .as_ref()
-            .context("the window's renderer has been released")?;
-        let (Some(device), Some(queue)) = (renderer.device(), renderer.queue()) else {
-            anyhow::bail!("the window's GPU resources have been released");
-        };
-        Ok(gpui_wgpu::external_texture_from_rgba(
-            device,
-            queue,
-            (size.width, size.height),
-            bgra,
-        ))
+        crate::fast::gpu_resources::external_texture_from_rgba(&self.0.state, size, bgra)
+    }
+
+    fn gpu_specs(&self) -> Option<GpuSpecs> {
+        self.borrow().renderer.as_ref()?.gpu_specs()
     }
 
     fn dmabuf_capabilities(&self) -> Option<gpui::DmaBufCapabilities> {
-        self.borrow().renderer.as_ref()?.dmabuf_capabilities()
-    }
-
-    fn import_dmabuf(
-        &mut self,
-        descriptor: gpui::DmaBufDescriptor,
-    ) -> anyhow::Result<gpui::ExternalTexture> {
-        let state = self.borrow();
-        let device = state
-            .renderer
-            .as_ref()
-            .and_then(|renderer| renderer.device())
-            .context("the window's GPU resources have been released")?;
-        gpui_wgpu::dmabuf::import(device, &descriptor)
+        crate::fast::gpu_resources::dmabuf_capabilities(&self.0.state)
     }
 
     fn play_system_bell(&self) {
@@ -2337,6 +2304,13 @@ impl PlatformWindow for WaylandWindow {
         if let Some(bell) = state.globals.system_bell.as_ref() {
             bell.ring(surface);
         }
+    }
+
+    fn import_dmabuf(
+        &mut self,
+        descriptor: gpui::DmaBufDescriptor,
+    ) -> anyhow::Result<gpui::ExternalTexture> {
+        crate::fast::gpu_resources::import_dmabuf(&self.0.state, descriptor)
     }
 
     fn a11y_init(&self, callbacks: gpui::A11yCallbacks) {

@@ -87,7 +87,7 @@ x11rb::atom_manager! {
     }
 }
 
-fn query_render_extent(
+pub(crate) fn query_render_extent(
     xcb: &Rc<XCBConnection>,
     x_window: xproto::Window,
 ) -> anyhow::Result<Size<DevicePixels>> {
@@ -267,8 +267,8 @@ pub struct X11WindowState {
     visual_id: u32,
     pub(crate) counter_id: sync::Counter,
     pub(crate) last_sync_counter: Option<sync::Int64>,
-    bounds: Bounds<Pixels>,
-    scale_factor: f32,
+    pub(crate) bounds: Bounds<Pixels>,
+    pub(crate) scale_factor: f32,
     /// Taken when the window is dropped. Its GPU objects use the X connection, so they mustn't
     /// outlive the window, which a display mode switch relies on.
     pub(crate) renderer: Option<WgpuRenderer>,
@@ -280,10 +280,6 @@ pub struct X11WindowState {
     maximized_vertical: bool,
     maximized_horizontal: bool,
     hidden: bool,
-    /// Set when this window asked X to map it. `X11WindowRef::is_mapped` tracks
-    /// the same thing for the client; this flag lets `activate` map a window
-    /// that was created hidden without a client round trip.
-    mapped: bool,
     active: bool,
     /// Owned by the client's `WindowRef`, which combines the mapped state with
     /// `VisibilityNotify`; this is the last value it reported.
@@ -318,7 +314,7 @@ pub(crate) struct X11WindowStatePtr {
     pub(crate) callbacks: Rc<RefCell<Callbacks>>,
     pub(crate) xcb: Rc<XCBConnection>,
     pub(crate) x_window: xproto::Window,
-    pub(crate) frame: Rc<crate::fast::x11_frame::FrameDemand>,
+    pub(crate) fast_frame: Rc<crate::fast::x11_frame::FrameDemand>,
 }
 
 impl rwh::HasWindowHandle for RawWindow {
@@ -860,7 +856,6 @@ impl X11WindowState {
                 maximized_vertical: false,
                 maximized_horizontal: false,
                 hidden: false,
-                mapped: false,
                 appearance,
                 handle,
                 background_appearance: WindowBackgroundAppearance::Opaque,
@@ -949,7 +944,7 @@ impl X11Window {
         parent_window: Option<X11WindowStatePtr>,
         supports_xinput_gestures: bool,
         is_bgr: bool,
-        frame: Rc<crate::fast::x11_frame::FrameDemand>,
+        fast_frame: Rc<crate::fast::x11_frame::FrameDemand>,
     ) -> anyhow::Result<Self> {
         let ptr = X11WindowStatePtr {
             state: Rc::new(RefCell::new(X11WindowState::new(
@@ -973,7 +968,7 @@ impl X11Window {
             callbacks: Rc::new(RefCell::new(Callbacks::default())),
             xcb: xcb.clone(),
             x_window,
-            frame,
+            fast_frame,
         };
 
         let state = ptr.state.borrow_mut();
@@ -1378,15 +1373,6 @@ impl X11WindowStatePtr {
         }
     }
 
-    /// Records the X server's map state on the window itself. `X11WindowRef`
-    /// tracks the same thing for the client; this flag tells `resize` whether a
-    /// `ConfigureNotify` will arrive. Kept in sync by the `MapNotify` and
-    /// `UnmapNotify` arms, which cover maps and unmaps made on another X
-    /// connection (the desktop shell shows and hides windows that way).
-    pub fn set_mapped(&self, mapped: bool) {
-        self.state.borrow_mut().mapped = mapped;
-    }
-
     pub fn set_appearance(&mut self, appearance: WindowAppearance) {
         let mut state = self.state.borrow_mut();
         state.appearance = appearance;
@@ -1462,11 +1448,12 @@ impl PlatformWindow for X11Window {
     }
 
     fn resize(&mut self, size: Size<Pixels>) {
-        let (width, height, mapped) = {
-            let state = self.0.state.borrow();
-            let size = size.to_device_pixels(state.scale_factor);
-            (size.width.0 as u32, size.height.0 as u32, state.mapped)
-        };
+        let state = self.0.state.borrow();
+        let size = size.to_device_pixels(state.scale_factor);
+        let width = size.width.0 as u32;
+        let height = size.height.0 as u32;
+        let mapped = crate::fast::x11_frame::FrameDemand::is_mapped(&self.0.fast_frame);
+        drop(state);
 
         check_reply(
             || {
@@ -1484,26 +1471,7 @@ impl PlatformWindow for X11Window {
         )
         .log_err();
         xcb_flush(&self.0.xcb);
-
-        // X never sends ConfigureNotify for a window that was never mapped, so
-        // record the size here. Do not run the resize callback: it re-enters the
-        // App, which is already borrowed while a caller drives the resize (test
-        // infrastructure syncs the window with `bounds_changed` afterwards).
-        if !mapped {
-            let mut state = self.0.state.borrow_mut();
-            state.bounds.size = Size {
-                width: px(width as f32 / state.scale_factor),
-                height: px(height as f32 / state.scale_factor),
-            };
-            match query_render_extent(&self.0.xcb, self.0.x_window) {
-                Ok(gpu_size) => {
-                    if let Some(renderer) = &mut state.renderer {
-                        renderer.update_drawable_size(gpu_size);
-                    }
-                }
-                Err(error) => log::error!("X11 QueryRenderExtent failed: {error}"),
-            }
-        }
+        crate::fast::x11_frame::record_unmapped_resize(&self.0, mapped, width, height);
     }
 
     fn scale_factor(&self) -> f32 {
@@ -1574,17 +1542,7 @@ impl PlatformWindow for X11Window {
     }
 
     fn activate(&self) {
-        {
-            let mut state = self.0.state.borrow_mut();
-            if !state.mapped {
-                check_reply(
-                    || "X11 MapWindow failed.",
-                    self.0.xcb.map_window(self.0.x_window),
-                )
-                .log_err();
-                state.mapped = true;
-            }
-        }
+        crate::fast::x11_frame::map_if_hidden(&self.0);
         let data = [1, xproto::Time::CURRENT_TIME.into(), 0, 0, 0];
         let message = xproto::ClientMessageEvent::new(
             32,
@@ -1676,7 +1634,7 @@ impl PlatformWindow for X11Window {
             || "X11 MapWindow failed.",
             self.0.xcb.map_window(self.0.x_window),
         )?;
-        self.0.state.borrow_mut().mapped = true;
+        crate::fast::x11_frame::FrameDemand::set_mapped(&self.0.fast_frame, true);
         Ok(())
     }
 
@@ -1756,15 +1714,19 @@ impl PlatformWindow for X11Window {
     }
 
     fn frame_waker(&self) -> Option<Rc<dyn Fn()>> {
-        Some(crate::fast::x11_frame::waker(&self.0.frame))
+        Some(crate::fast::x11_frame::waker(&self.0.fast_frame))
     }
 
     fn schedule_frame(&self) {
-        crate::fast::x11_frame::FrameDemand::request(&self.0.frame);
+        crate::fast::x11_frame::FrameDemand::request(&self.0.fast_frame);
     }
 
     fn on_request_frame(&self, callback: Box<dyn FnMut(RequestFrameOptions)>) {
         self.0.callbacks.borrow_mut().request_frame = Some(callback);
+    }
+
+    fn draw_composed(&self, scene: gpui::ComposedScene<'_>) {
+        crate::fast::composition::x11::draw_composed(self, scene)
     }
 
     fn on_input(&self, callback: Box<dyn FnMut(PlatformInput) -> gpui::DispatchEventResult>) {
@@ -1775,12 +1737,20 @@ impl PlatformWindow for X11Window {
         self.0.callbacks.borrow_mut().active_status_change = Some(callback);
     }
 
+    fn enable_window_composition(&self) -> anyhow::Result<()> {
+        crate::fast::composition::x11::enable_window_composition(self)
+    }
+
     fn on_visibility_change(&self, callback: Box<dyn FnMut(WindowVisibility)>) {
         self.0.callbacks.borrow_mut().visibility_change = Some(callback);
     }
 
     fn on_hover_status_change(&self, callback: Box<dyn FnMut(bool)>) {
         self.0.callbacks.borrow_mut().hovered_status_change = Some(callback);
+    }
+
+    fn create_native_surface(&self) -> anyhow::Result<Rc<dyn gpui::PlatformSurfaceAttachment>> {
+        crate::fast::composition::x11::create_native_surface(self)
     }
 
     fn on_resize(&self, callback: Box<dyn FnMut(Size<Pixels>, f32)>) {
@@ -1794,6 +1764,13 @@ impl PlatformWindow for X11Window {
     // A GPUI display on X11 is an X screen, which spans every monitor, and a
     // window never changes screen.
     fn on_display_changed(&self, _callback: Box<dyn FnMut()>) {}
+
+    fn set_composition_order(
+        &self,
+        fast_surfaces: &[gpui::PlatformCompositionSurface],
+    ) -> anyhow::Result<()> {
+        crate::fast::composition::x11::set_composition_order(self, fast_surfaces)
+    }
 
     fn on_should_close(&self, callback: Box<dyn FnMut() -> bool>) {
         self.0.callbacks.borrow_mut().should_close = Some(callback);
@@ -1838,7 +1815,7 @@ impl PlatformWindow for X11Window {
             }
 
             inner.force_render_after_recovery = true;
-            crate::fast::x11_frame::FrameDemand::request(&self.0.frame);
+            crate::fast::x11_frame::FrameDemand::request(&self.0.fast_frame);
             return;
         }
 
@@ -1846,37 +1823,13 @@ impl PlatformWindow for X11Window {
 
         if renderer.needs_redraw() {
             inner.force_render_after_recovery = true;
-            crate::fast::x11_frame::FrameDemand::request(&self.0.frame);
+            crate::fast::x11_frame::FrameDemand::request(&self.0.fast_frame);
         }
     }
 
     #[cfg(any(test, feature = "test-support"))]
     fn render_to_image(&self, scene: &Scene) -> anyhow::Result<image::RgbaImage> {
-        let mut state = self.0.state.borrow_mut();
-        let renderer = state
-            .renderer
-            .as_mut()
-            .ok_or_else(|| anyhow::anyhow!("the window has no renderer"))?;
-        renderer.render_to_image(scene)
-    }
-
-    fn draw_composed(&self, scene: gpui::ComposedScene<'_>) {
-        crate::fast::composition::x11::draw_composed(self, scene)
-    }
-
-    fn enable_window_composition(&self) -> anyhow::Result<()> {
-        crate::fast::composition::x11::enable_window_composition(self)
-    }
-
-    fn create_native_surface(&self) -> anyhow::Result<Rc<dyn gpui::PlatformSurfaceAttachment>> {
-        crate::fast::composition::x11::create_native_surface(self)
-    }
-
-    fn set_composition_order(
-        &self,
-        fast_surfaces: &[gpui::PlatformCompositionSurface],
-    ) -> anyhow::Result<()> {
-        crate::fast::composition::x11::set_composition_order(self, fast_surfaces)
+        crate::fast::gpu_resources::render_to_image(&self.0.state, scene)
     }
 
     fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {
@@ -2073,56 +2026,32 @@ impl PlatformWindow for X11Window {
         client.update_ime_position(bounds);
     }
 
-    fn gpu_specs(&self) -> Option<GpuSpecs> {
-        self.0.state.borrow().renderer.as_ref()?.gpu_specs()
-    }
-
     fn external_texture_from_rgba(
         &mut self,
         size: Size<u32>,
         bgra: &[u8],
     ) -> anyhow::Result<gpui::ExternalTexture> {
-        let state = self.0.state.borrow();
-        let renderer = state
-            .renderer
-            .as_ref()
-            .context("the window's renderer has been released")?;
-        let (Some(device), Some(queue)) = (renderer.device(), renderer.queue()) else {
-            anyhow::bail!("the window's GPU resources have been released");
-        };
-        Ok(gpui_wgpu::external_texture_from_rgba(
-            device,
-            queue,
-            (size.width, size.height),
-            bgra,
-        ))
+        crate::fast::gpu_resources::external_texture_from_rgba(&self.0.state, size, bgra)
+    }
+
+    fn gpu_specs(&self) -> Option<GpuSpecs> {
+        self.0.state.borrow().renderer.as_ref()?.gpu_specs()
     }
 
     fn dmabuf_capabilities(&self) -> Option<gpui::DmaBufCapabilities> {
-        self.0
-            .state
-            .borrow()
-            .renderer
-            .as_ref()?
-            .dmabuf_capabilities()
+        crate::fast::gpu_resources::dmabuf_capabilities(&self.0.state)
+    }
+
+    fn play_system_bell(&self) {
+        // Volume 0% means don't increase or decrease from system volume
+        let _ = self.0.xcb.bell(0);
     }
 
     fn import_dmabuf(
         &mut self,
         descriptor: gpui::DmaBufDescriptor,
     ) -> anyhow::Result<gpui::ExternalTexture> {
-        let state = self.0.state.borrow();
-        let device = state
-            .renderer
-            .as_ref()
-            .and_then(|renderer| renderer.device())
-            .context("the window's GPU resources have been released")?;
-        gpui_wgpu::dmabuf::import(device, &descriptor)
-    }
-
-    fn play_system_bell(&self) {
-        // Volume 0% means don't increase or decrease from system volume
-        let _ = self.0.xcb.bell(0);
+        crate::fast::gpu_resources::import_dmabuf(&self.0.state, descriptor)
     }
 
     fn a11y_init(&self, callbacks: gpui::A11yCallbacks) {

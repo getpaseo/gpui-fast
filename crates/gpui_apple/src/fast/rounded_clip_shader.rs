@@ -3,6 +3,21 @@
 //! rasterization itself is unmasked; its premultiplied result is masked when
 //! the path sprite is composited, avoiding applying coverage twice.
 
+/// The clip stack type the shaders read; upstream's `ContentMask` in this list.
+pub const CLIP_MASK: &str = "ClipMask";
+
+/// The renderer source whose exported types cbindgen reads: our rewrite, which
+/// `gpui_apple.rs` loads in place of upstream's `metal_renderer.rs`.
+pub const RENDERER_SOURCE: &str = "src/fast/metal_renderer.rs";
+
+/// The gpui files defining the scene types the shaders read, in place of
+/// upstream's `scene.rs`, which holds none of the fork's fields.
+pub const SCENE_SOURCE: &str = "src/fast/scene_types.rs";
+pub const CLIP_MASK_SOURCE: &str = "src/fast/clip_mask.rs";
+
+/// Our rewrite of upstream's `shaders.metal`, which stays as upstream has it, unused.
+pub const SHADER_SOURCE: &str = "./src/fast/shaders.metal";
+
 pub fn source(source: &str) -> String {
     let mut source = source.to_owned();
     for name in [

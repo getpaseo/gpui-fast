@@ -143,15 +143,178 @@ pub(crate) struct A11yLog {
     preserve_next_pop: bool,
     /// Where in `ops` each open node was pushed, if it was logged.
     open_pushes: Vec<Option<usize>>,
+    /// For each open node, what text painted inside it does to its name.
+    names: Vec<Naming>,
+}
+
+/// What text painted inside an open node does to names: a node a user
+/// activates by name (a button, a link, a tab) or a tooltip and has no label
+/// is named by it, as on the web; one with a label keeps it from naming a node around it.
+enum Naming {
+    Collect(String),
+    Stop,
+    Pass,
+}
+
+impl Naming {
+    fn of(node: &accesskit::Node) -> Self {
+        match (named_by_contents(node), node.label().is_some()) {
+            (false, _) => Naming::Pass,
+            (true, false) => Naming::Collect(String::new()),
+            (true, true) => Naming::Stop,
+        }
+    }
+}
+
+fn named_by_contents(node: &accesskit::Node) -> bool {
+    use accesskit::Role;
+    matches!(
+        node.role(),
+        Role::Button
+            | Role::DefaultButton
+            | Role::Link
+            | Role::CheckBox
+            | Role::RadioButton
+            | Role::Switch
+            | Role::Tab
+            | Role::MenuItem
+            | Role::MenuItemCheckBox
+            | Role::MenuItemRadio
+            | Role::ListBoxOption
+            | Role::TreeItem
+            | Role::Tooltip
+    )
+}
+
+/// Longest name taken from contents, in characters: a clickable card names
+/// itself by its first words, not its whole text.
+const CONTENTS_NAME_MAX: usize = 80;
+
+/// The name for `text` painted inside a node: whitespace collapsed, cut at
+/// [`CONTENTS_NAME_MAX`]; `None` when there is none.
+fn contents_name(text: &str) -> Option<String> {
+    let mut name = String::new();
+    for word in text.split_whitespace() {
+        if !name.is_empty() {
+            name.push(' ');
+        }
+        name.push_str(word);
+    }
+    if name.chars().count() > CONTENTS_NAME_MAX {
+        name = name.chars().take(CONTENTS_NAME_MAX - 1).collect::<String>();
+        name.push('…');
+    }
+    (!name.is_empty()).then_some(name)
+}
+
+/// The node of the tooltip on show; a window shows one at a time.
+pub(crate) const TOOLTIP_NODE_ID: NodeId = NodeId(u64::MAX - 1);
+
+impl A11yNodeBuilder {
+    /// Whether the node being built is inside a scroll container.
+    pub(crate) fn in_scroll_view(&self) -> bool {
+        self.nodes_stack
+            .iter()
+            .any(|node| node.role() == accesskit::Role::ScrollView)
+    }
+
+    /// Makes the open node take its name from the text painted inside it.
+    pub(crate) fn name_from_contents(&mut self) {
+        if let Some(naming) = self.fast.names.last_mut() {
+            *naming = Naming::Collect(String::new());
+        }
+    }
+
+    /// Sets how the node a retained stretch pushed again is named: by the
+    /// text inside it when it was last frame, and otherwise not at all, as
+    /// its role alone would have it collect text it had a label for.
+    pub(crate) fn name_replayed(&mut self, named: bool) {
+        if let Some(naming) = self.fast.names.last_mut() {
+            if named {
+                *naming = Naming::Collect(String::new());
+            } else if matches!(naming, Naming::Collect(_)) {
+                *naming = Naming::Stop;
+            }
+        }
+    }
+
+    /// Whether the open node takes its name from the text painted inside it.
+    pub(crate) fn takes_name_from_contents(&self) -> bool {
+        matches!(self.fast.names.last(), Some(Naming::Collect(_)))
+    }
+
+    /// Text painted with no node of its own: it names the innermost open node
+    /// that takes its name from its contents. Returns whether it named one.
+    pub(crate) fn add_text(&mut self, text: &str) -> bool {
+        for naming in self.fast.names.iter_mut().rev() {
+            match naming {
+                Naming::Collect(name) => {
+                    if !name.is_empty() {
+                        name.push(' ');
+                    }
+                    name.push_str(text);
+                    return true;
+                }
+                Naming::Stop => return true,
+                Naming::Pass => {}
+            }
+        }
+        false
+    }
+}
+
+/// Puts a node's author-provided identifier (`Element::accessibility_id`),
+/// which test tooling resolves nodes by, in its debug JSON.
+pub(crate) fn author_id_json(
+    node: &accesskit::Node,
+    map: &mut serde_json::Map<String, serde_json::Value>,
+) {
+    if let Some(v) = node.author_id() {
+        map.insert("author_id".into(), serde_json::json!(v));
+    }
+}
+
+/// Puts a node's hidden and disabled flags in its debug JSON.
+pub(crate) fn hidden_disabled_json(
+    node: &accesskit::Node,
+    aria: &mut serde_json::Map<String, serde_json::Value>,
+) {
+    if node.is_hidden() {
+        aria.insert("hidden".into(), serde_json::json!(true));
+    }
+    if node.is_disabled() {
+        aria.insert("disabled".into(), serde_json::json!(true));
+    }
 }
 
 impl A11yLog {
     #[inline]
-    pub(crate) fn push(log: &mut Self, id: NodeId, role: accesskit::Role) {
+    pub(crate) fn push(log: &mut Self, id: NodeId, node: &accesskit::Node) {
+        log.names.push(Naming::of(node));
         log.open_pushes.push(log.recording.then_some(log.ops.len()));
         if log.recording {
-            log.ops.push(Op::Push(id, false, role));
+            log.ops.push(Op::Push(id, false, node.role()));
         }
+    }
+
+    /// Finishes the open node's naming: a node that takes its name from the
+    /// text painted inside it and has no label is labelled by it.
+    #[inline]
+    pub(crate) fn pop_named(log: &mut Self, node: &mut accesskit::Node) {
+        if let Some(Naming::Collect(name)) = log.names.pop()
+            && node.label().is_none()
+            && let Some(name) = contents_name(&name)
+        {
+            node.set_label(name);
+            Self::named(log);
+        }
+    }
+
+    /// Starts the naming of a frame, with the root open.
+    #[inline]
+    pub(crate) fn root_names(log: &mut Self) {
+        log.names.clear();
+        log.names.push(Naming::Pass);
     }
 
     #[inline]
@@ -620,6 +783,40 @@ pub(crate) fn layer_needs_repaint(window: &Window, stretch: Option<&A11yStretch>
     window.a11y.is_active() && stretch.is_none_or(|stretch| stretch.placed_synthetic)
 }
 
+/// Opens the tooltip's node in the accessibility tree, named by its contents, so
+/// a background driver that hovered can read the tooltip's text. Returns whether
+/// a node was opened, to be passed to [`end_tooltip_node`].
+pub(crate) fn begin_tooltip_node(
+    window: &mut Window,
+    tooltip_bounds: crate::Bounds<crate::Pixels>,
+) -> bool {
+    let opened = window.a11y.is_active()
+        && window.a11y.nodes.push(
+            TOOLTIP_NODE_ID,
+            accesskit::Node::new(accesskit::Role::Tooltip),
+        );
+    if opened {
+        let scale = window.scale_factor();
+        if let Some(node) = window.a11y.nodes.current_node_mut() {
+            node.set_bounds(accesskit::Rect {
+                x0: (tooltip_bounds.origin.x.0 * scale) as f64,
+                y0: (tooltip_bounds.origin.y.0 * scale) as f64,
+                x1: (tooltip_bounds.right().0 * scale) as f64,
+                y1: (tooltip_bounds.bottom().0 * scale) as f64,
+            });
+        }
+        window.a11y.nodes.name_from_contents();
+    }
+    opened
+}
+
+/// Closes the node [`begin_tooltip_node`] opened.
+pub(crate) fn end_tooltip_node(window: &mut Window, opened: bool) {
+    if opened {
+        window.a11y.nodes.pop();
+    }
+}
+
 #[cfg(test)]
 impl Window {
     /// Makes the window build its accessibility tree from the next frame on
@@ -689,5 +886,42 @@ impl CapturedAt {
     pub(crate) fn to_rfc3339(&self) -> String {
         chrono::DateTime::<chrono::Local>::from(self.0)
             .to_rfc3339_opts(chrono::SecondsFormat::Millis, false)
+    }
+}
+
+impl crate::Interactivity {
+    /// Whether hovering it changes anything: its style, a group's, a listener or
+    /// a tooltip. Assistive technology hovers it with `ShowTooltip`, which a
+    /// window handles as the pointer moving onto its center.
+    pub(crate) fn hovers(&self) -> bool {
+        self.hover_style.is_some()
+            || self.group.is_some()
+            || self.hover_listener.is_some()
+            || self.tooltip_builder.is_some()
+    }
+}
+
+/// The role of a `Div` with no role of its own. Something a user can click is
+/// a button unless it says otherwise, so assistive technology (and GUI
+/// drivers) can find and press it.
+pub(crate) fn fallback_role(interactivity: &crate::Interactivity) -> Option<accesskit::Role> {
+    if interactivity.override_role.is_some() {
+        None
+    } else if !interactivity.click_listeners.is_empty() {
+        Some(accesskit::Role::Button)
+    } else if interactivity.scroll_offset.is_some() {
+        // So a GUI driver's ScrollIntoView can find the containers to scroll.
+        Some(accesskit::Role::ScrollView)
+    } else {
+        // Reachable so that it can be hovered (see `Interactivity::hovers`)
+        interactivity.hovers().then_some(accesskit::Role::Group)
+    }
+}
+
+/// Lets assistive technology hover an element that hovering changes.
+pub(crate) fn add_hover_actions(interactivity: &crate::Interactivity, node: &mut accesskit::Node) {
+    if interactivity.hovers() {
+        node.add_action(accesskit::Action::ShowTooltip);
+        node.add_action(accesskit::Action::HideTooltip);
     }
 }

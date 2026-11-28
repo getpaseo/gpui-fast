@@ -1,10 +1,14 @@
 mod cosmic_text_system;
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+#[path = "fast/dmabuf.rs"]
 pub mod dmabuf;
+#[path = "fast/external_textures.rs"]
 mod external_textures;
 mod fast;
 mod wgpu_atlas;
+#[path = "fast/wgpu_context.rs"]
 mod wgpu_context;
+#[path = "fast/wgpu_renderer.rs"]
 mod wgpu_renderer;
 
 pub use cosmic_text_system::*;

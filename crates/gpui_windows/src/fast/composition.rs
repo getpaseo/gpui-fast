@@ -133,6 +133,7 @@ pub(crate) fn set_composition_order(
 /// Forwarded to by `DirectXRenderer::handle_device_lost_impl` before it
 /// releases the lost device: drops what was created on it.
 pub(crate) fn release(renderer: &mut DirectXRenderer) {
+    super::layers::release_tiles(renderer);
     let state = &mut renderer.fast_composition;
     state.overlays.clear();
     state.tree = None;
@@ -142,6 +143,9 @@ pub(crate) fn release(renderer: &mut DirectXRenderer) {
 /// recreated the devices and DirectComposition: rebuilds the composition on
 /// them.
 pub(crate) fn recreate(renderer: &mut DirectXRenderer) -> Result<()> {
+    if let Some(devices) = &renderer.devices {
+        super::shared_device::recover_atlas(&renderer.atlas, devices);
+    }
     let DirectXRenderer {
         devices,
         direct_composition,

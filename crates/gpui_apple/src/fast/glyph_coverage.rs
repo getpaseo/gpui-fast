@@ -29,6 +29,15 @@ pub(crate) fn level_for_color(color: Hsla, smoothing: bool) -> u8 {
     ((luminance.clamp(0.0, 1.0) * 255.0).round() as u32 >> 5) as u8
 }
 
+/// [`level_for_color`] for a colour already converted to RGBA.
+pub(crate) fn level(rgba: Rgba, smoothing: bool) -> u8 {
+    if !smoothing {
+        return UNADJUSTED;
+    }
+    let luminance = 0.2126 * rgba.r + 0.7152 * rgba.g + 0.0722 * rgba.b;
+    ((luminance.clamp(0.0, 1.0) * 255.0).round() as u32 >> 5) as u8
+}
+
 /// Fills glyphs with plain black and no font smoothing, so the mask holds raw coverage.
 pub(crate) fn begin_unsmoothed(cx: &CGContext) {
     cx.set_gray_fill_color(0.0, 1.0);

@@ -221,6 +221,85 @@ impl SceneClips {
     }
 }
 
+/// Makes hidden overflow clip to the element's rounded corners as well as
+/// its rectangle: what `Styled::overflow_clips_corners` sets.
+pub(crate) fn clip_corners(style: &mut crate::StyleRefinement) {
+    style.fast_overflow_clips_corners = Some(true);
+}
+
+impl Style {
+    /// [`Style::overflow_mask`], rounded to the element's corners when it
+    /// clips them (`fast_overflow_clips_corners`); draw under it with
+    /// [`crate::Window::with_clip_mask`].
+    pub(crate) fn fast_overflow_clip_mask(
+        &self,
+        bounds: Bounds<Pixels>,
+        rem_size: Pixels,
+    ) -> Option<crate::ClipMask<Pixels>> {
+        let element = bounds;
+        let mut min = bounds.origin;
+        let mut max = bounds.bottom_right();
+        if self.overflow.x == Overflow::Visible && self.overflow.y == Overflow::Visible {
+            return None;
+        }
+
+        if self
+            .border_color
+            .is_some_and(|color| !color.is_transparent())
+        {
+            min.x += self.border_widths.left.to_pixels(rem_size);
+            max.x -= self.border_widths.right.to_pixels(rem_size);
+            min.y += self.border_widths.top.to_pixels(rem_size);
+            max.y -= self.border_widths.bottom.to_pixels(rem_size);
+        }
+
+        let bounds = match (
+            self.overflow.x == Overflow::Visible,
+            self.overflow.y == Overflow::Visible,
+        ) {
+            (true, true) => return None,
+            (true, false) => Bounds::from_corners(
+                point(min.x, bounds.origin.y),
+                point(max.x, bounds.bottom_right().y),
+            ),
+            (false, true) => Bounds::from_corners(
+                point(bounds.origin.x, min.y),
+                point(bounds.bottom_right().x, max.y),
+            ),
+            (false, false) => Bounds::from_corners(min, max),
+        };
+
+        if self.fast_overflow_clips_corners
+            && self.overflow.x != Overflow::Visible
+            && self.overflow.y != Overflow::Visible
+        {
+            // The clip is the padding box, so its radii are the outer radii less the
+            // border on each side of the corner.
+            let outer = self
+                .corner_radii
+                .to_pixels(rem_size)
+                .clamp_radii_for_quad_size(element.size);
+            let inset =
+                |radius: Pixels, a: Pixels, b: Pixels| (radius - a.max(b)).max(Pixels::ZERO);
+            let (top, right, bottom, left) = (
+                min.y - element.origin.y,
+                element.bottom_right().x - max.x,
+                element.bottom_right().y - max.y,
+                min.x - element.origin.x,
+            );
+            let corner_radii = Corners {
+                top_left: inset(outer.top_left, top, left),
+                top_right: inset(outer.top_right, top, right),
+                bottom_right: inset(outer.bottom_right, bottom, right),
+                bottom_left: inset(outer.bottom_left, bottom, left),
+            };
+            return Some(crate::ClipMask::rounded(bounds, corner_radii));
+        }
+
+        Some(crate::ClipMask::new(bounds))
+    }
+}
+
 pub(crate) fn clear(scene: &mut Scene) {
     scene.fast_rounded_clip.scopes.clear();
     scene.fast_rounded_clip.active.clear();

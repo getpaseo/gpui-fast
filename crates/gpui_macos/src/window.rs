@@ -45,7 +45,7 @@ use objc2_app_kit::{
     NSPasteboardWriting, NSRequestUserAttentionType, NSScreen, NSTrackingArea,
     NSTrackingAreaOptions, NSView, NSViewLayerContentsRedrawPolicy, NSVisualEffectBlendingMode,
     NSVisualEffectMaterial, NSVisualEffectState, NSWindow, NSWindowAnimationBehavior,
-    NSWindowButton, NSWindowCollectionBehavior, NSWindowOcclusionState, NSWindowOrderingMode,
+    NSWindowButton, NSWindowCollectionBehavior, NSWindowOrderingMode,
     NSWindowStyleMask, NSWindowTitleVisibility, NSWorkspace,
 };
 use objc2_core_graphics::CGColor;
@@ -832,11 +832,7 @@ impl MacWindowState {
     /// weakly to deliver frames.
     fn start_display_link(&mut self, window_state: &Rc<Mutex<MacWindowState>>) {
         self.stop_display_link();
-        if !crate::fast::test_active::visible(
-            self.native_window()
-                .occlusionState()
-                .contains(NSWindowOcclusionState::Visible),
-        ) {
+        if !crate::fast::test_active::window_visible(self.native_window()) {
             return;
         }
         match &mut self.frame_source {
@@ -2164,24 +2160,7 @@ impl PlatformWindow for MacWindow {
         this.renderer.draw(scene);
     }
 
-    fn draw_composed(&self, scene: gpui::ComposedScene<'_>) {
-        crate::fast::composition::draw_composed(&self.0, scene)
-    }
-
-    fn enable_window_composition(&self) -> anyhow::Result<()> {
-        crate::fast::composition::enable_window_composition(&self.0)
-    }
-
-    fn create_native_surface(&self) -> anyhow::Result<Rc<dyn gpui::PlatformSurfaceAttachment>> {
-        crate::fast::composition::create_native_surface(&self.0)
-    }
-
-    fn set_composition_order(
-        &self,
-        fast_surfaces: &[gpui::PlatformCompositionSurface],
-    ) -> anyhow::Result<()> {
-        crate::fast::composition::set_composition_order(&self.0, fast_surfaces)
-    }
+    crate::fast::window_methods::composition_methods!();
 
     // GPUI calls this without waking the frame waker when a window only needs
     // a present, so a paused Metal link must resume here too.
@@ -3038,12 +3017,7 @@ pub(crate) extern "C" fn handle_view_event(this: &AnyObject, _: Sel, native_even
 }
 
 fn visibility(state: &MacWindowState) -> WindowVisibility {
-    let is_visible = crate::fast::test_active::visible(
-        state
-            .native_window()
-            .occlusionState()
-            .contains(NSWindowOcclusionState::Visible),
-    );
+    let is_visible = crate::fast::test_active::window_visible(state.native_window());
     if is_visible {
         WindowVisibility::Visible
     } else {
@@ -3086,11 +3060,7 @@ fn report_visibility(window_state: &Rc<Mutex<MacWindowState>>) {
 extern "C" fn window_did_change_occlusion_state(this: &AnyObject, _: Sel, _: *mut AnyObject) {
     let window_state = unsafe { get_window_state(this) };
     let mut lock = window_state.lock();
-    if crate::fast::test_active::visible(
-        lock.native_window()
-            .occlusionState()
-            .contains(NSWindowOcclusionState::Visible),
-    ) {
+    if crate::fast::test_active::window_visible(lock.native_window()) {
         lock.move_traffic_light();
         lock.start_display_link(&window_state);
     } else {

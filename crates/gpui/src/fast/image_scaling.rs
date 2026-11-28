@@ -827,9 +827,42 @@ pub(crate) fn gate(
     loaded
 }
 
-/// Forwarded to by `Window::paint_image` when the atlas has no tile for a
-/// variant whose pixels were released.
-pub(crate) fn missing(data: &RenderImage) {
+/// Removes from `atlas` the tiles of the variants of `data`.
+pub(crate) fn drop_variants(atlas: &dyn crate::PlatformAtlas, data: &RenderImage) {
+    for image_id in variant_ids(data) {
+        let params = crate::RenderImageParams {
+            image_id,
+            frame_index: 0,
+        };
+        atlas.remove(&params.into());
+    }
+}
+
+/// The atlas tile of `params`, uploaded from `data` when absent; `None` when the pixels of a
+/// variant were released and the atlas lost its tile, which is then decoded again.
+pub(crate) fn atlas_tile(
+    atlas: &dyn crate::PlatformAtlas,
+    params: crate::RenderImageParams,
+    data: &RenderImage,
+    frame_index: usize,
+) -> Result<Option<crate::AtlasTile>> {
+    let tile = atlas.get_or_insert_with(params.into(), &mut || {
+        let Some(bytes) = data.as_bytes(frame_index) else {
+            return Ok(None);
+        };
+        Ok(Some((
+            data.size(frame_index),
+            std::borrow::Cow::Borrowed(bytes),
+        )))
+    })?;
+    if tile.is_none() {
+        missing(data);
+    }
+    Ok(tile)
+}
+
+/// Called when the atlas has no tile for a variant whose pixels were released.
+fn missing(data: &RenderImage) {
     if matches!(data.fast_lazy, Some(Lazy::Released { .. })) {
         registry().lock().unwrap().missing.push(data.id);
     }

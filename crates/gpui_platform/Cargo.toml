@@ -28,6 +28,7 @@ x11 = ["gpui_linux/x11"]
 
 [[test]]
 name = "screenshots"
+path = "src/fast/screenshots.rs"
 required-features = ["test-support"]
 
 [[bench]]

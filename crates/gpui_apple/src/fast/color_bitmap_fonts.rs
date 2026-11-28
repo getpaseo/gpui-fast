@@ -32,6 +32,11 @@ impl ColorBitmapFonts {
     }
 }
 
+/// Whether the font `font_id` is a colour bitmap font, as noted by `note`.
+pub(crate) fn has(fonts: &ColorBitmapFonts, font_id: FontId) -> bool {
+    fonts.contains(font_id)
+}
+
 fn has_sbix_table(font: &FontKitFont) -> bool {
     const SBIX: u32 = u32::from_be_bytes(*b"sbix");
     font.native_font()

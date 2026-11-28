@@ -56,7 +56,7 @@ use crate::{
     Reservation, ScreenCaptureSource, SharedString, SubscriberSet, Subscription, SvgRenderer,
     SystemNotification, SystemNotificationResponse, Task, TextRenderingMode, TextSystem,
     ThermalState, Window, WindowAppearance, WindowButtonLayout, WindowHandle, WindowId,
-    WindowInvalidator, WindowRemoved, WindowingRequest,
+    WindowInvalidator, WindowingRequest,
     colors::{Colors, GlobalColors},
     hash, init_app_menus,
 };
@@ -1491,12 +1491,19 @@ impl App {
         invalidator: WindowInvalidator,
         entities: &FxHashSet<EntityId>,
     ) {
-        crate::fast::tracked_entities::record_entities_accessed(
+        let mut tracked_entities =
+            std::mem::take(self.tracked_entities.entry(window_handle.id).or_default());
+        crate::fast::tracked_entities::update_invalidators(
             self,
-            window_handle,
+            window_handle.id,
             invalidator,
             entities,
+            &tracked_entities,
         );
+        tracked_entities.clear();
+        tracked_entities.extend(entities.iter().copied());
+        self.tracked_entities
+            .insert(window_handle.id, tracked_entities);
     }
 
     pub(crate) fn new_observer(&mut self, key: EntityId, value: Handler) -> Subscription {
@@ -2370,7 +2377,7 @@ impl App {
                 drop(result.take());
             }
         });
-        result.ok_or(WindowRemoved.into())
+        result.ok_or_else(crate::fast::misc::window_removed::error)
     }
 
     /// Creates an `AsyncApp`, which can be cloned and has a static lifetime

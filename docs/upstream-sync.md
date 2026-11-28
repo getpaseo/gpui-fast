@@ -258,6 +258,19 @@ No application-specific timeline policy belongs here.
   instead. It lives in `fast::ui_test` and is described in
   `docs/ui-testing.md`. Builds without `test-support` see no difference.
 
+- Rounded overflow clips: `Style` and `StyleRefinement` have a public
+  `fast_overflow_clips_corners` field (named so for the check, which marks a
+  threaded field by its `fast_` prefix; it was `overflow_clips_corners`),
+  which `Styled::overflow_clips_corners()` sets, so hidden overflow clips to
+  the element's rounded corners as CSS and React Native do. Code that sets
+  the field itself, like `rn-gpui`, uses the new name. `gpui` exports
+  `ClipMask`, a `ContentMask` that can carry one rounded rectangle, and
+  `Window` gains `with_clip_mask`, which draws under one; both live in
+  `fast::clip_mask` and `fast::window_paint`. `Style::overflow_clip_mask` is
+  `pub(crate)` now (`fast_overflow_clip_mask`), and `Style::overflow_mask`
+  is upstream's. Where the field is off, which is the default, the clip
+  stays a rectangle.
+
 When the check fails, move the change into a `fast/` module and leave a hook
 behind that names it; use `git diff <import_commit> -- <file>` to see what
 differs.

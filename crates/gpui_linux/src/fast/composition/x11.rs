@@ -739,6 +739,27 @@ pub(crate) fn pointer_position(
         })
 }
 
+impl crate::linux::X11Client {
+    /// The window an XInput event is for: one of the client's windows, or the
+    /// window a composition surface forwards its pointer input to.
+    pub(crate) fn fast_pointer_window(
+        &self,
+        x_window: xproto::Window,
+    ) -> Option<X11WindowStatePtr> {
+        self.get_window(x_window)
+            .or_else(|| pointer_window(x_window))
+    }
+
+    pub(crate) fn fast_pointer_pos(
+        &self,
+        x_window: xproto::Window,
+        position: Point<gpui::Pixels>,
+        scale: f32,
+    ) -> Point<gpui::Pixels> {
+        pointer_position(x_window, position, scale)
+    }
+}
+
 /// Whether a window draws the GPUI content above its native surfaces into an
 /// overlay window.
 enum Overlay {

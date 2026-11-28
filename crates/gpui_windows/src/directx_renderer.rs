@@ -19,7 +19,7 @@ use windows::{
     core::{HSTRING, Interface},
 };
 
-use crate::directx_renderer::shader_resources::{RawShaderBytes, ShaderModule, ShaderTarget};
+use crate::directx_renderer::shader_resources::ShaderModule;
 use crate::*;
 use gpui::*;
 
@@ -95,28 +95,15 @@ pub(crate) struct DirectXRenderPipelines {
     pub(crate) mono_sprites: PipelineState<MonochromeSprite>,
     pub(crate) subpixel_sprites: PipelineState<SubpixelSprite>,
     pub(crate) poly_sprites: PipelineState<PolychromeSprite>,
-    /// Scales what is beneath a mask sprite by its alpha.
-    pub(crate) destination_in_blend: ID3D11BlendState,
+    pub(crate) fast_destination_in_blend: ID3D11BlendState,
 }
 
 pub(crate) struct DirectXGlobalElements {
     pub(crate) global_params_buffer: Option<ID3D11Buffer>,
     pub(crate) batch_params_buffer: Option<ID3D11Buffer>,
     pub(crate) sampler: Option<ID3D11SamplerState>,
-    /// The frame's transform table, which the vertex stage reads at `t2`.
-    pub(crate) transform_buffer: ID3D11Buffer,
-    pub(crate) transform_view: Option<ID3D11ShaderResourceView>,
-    pub(crate) filter_buffer: ID3D11Buffer,
-    pub(crate) filter_view: Option<ID3D11ShaderResourceView>,
+    pub(crate) fast_transforms: crate::fast::transforms::Buffers,
 }
-
-/// Entries the transform table's buffer holds; a frame with more draws the
-/// rest untransformed.
-const TRANSFORM_CAPACITY: usize = 16384;
-/// A `TransformationMatrix` in the shader: a 2x2 matrix then a translation.
-const TRANSFORM_SIZE: usize = 24;
-/// A `ColorFilter` in the shader: twenty floats.
-const FILTER_SIZE: usize = 80;
 
 struct Annotation<'a>(&'a ID3DUserDefinedAnnotation);
 
@@ -169,11 +156,6 @@ impl DirectXRendererDevices {
 }
 
 impl DirectXRenderer {
-    /// What the effect groups have cost this renderer so far.
-    pub fn effect_stats(&self) -> gpui::EffectStats {
-        self.fast_frame.layers.effect_stats()
-    }
-
     pub(crate) fn new(
         hwnd: HWND,
         directx_devices: &DirectXDevices,
@@ -186,7 +168,6 @@ impl DirectXRenderer {
         let devices = DirectXRendererDevices::new(directx_devices, disable_direct_composition)
             .context("Creating DirectX devices")?;
         let atlas = crate::fast::shared_device::atlas(&devices);
-        crate::fast::dynamic_textures::init(&devices.device, &devices.device_context);
 
         let resources = DirectXResources::new(&devices, 1, 1, hwnd, disable_direct_composition)
             .context("Creating DirectX resources")?;
@@ -278,8 +259,7 @@ impl DirectXRenderer {
                 .swap_chain
                 .Present(0, DXGI_PRESENT(0))
         };
-        #[cfg(test)]
-        crate::fast::native_tests::present(self.hwnd, self.direct_composition.is_some(), result.0);
+        crate::fast::test_hooks::present(self.hwnd, self.direct_composition.is_some(), result.0);
         result.ok().context("Presenting swap chain failed")
     }
 
@@ -291,7 +271,6 @@ impl DirectXRenderer {
     }
 
     fn handle_device_lost_impl(&mut self, directx_devices: &DirectXDevices) -> Result<()> {
-        crate::fast::layers::release_tiles(self);
         crate::fast::composition::release(self);
         let disable_direct_composition = self.direct_composition.is_none();
 
@@ -342,8 +321,6 @@ impl DirectXRenderer {
             Some(composition)
         };
 
-        crate::fast::shared_device::recover_atlas(&self.atlas, &devices);
-
         unsafe {
             devices
                 .device_context
@@ -383,22 +360,12 @@ impl DirectXRenderer {
         scene: &Scene,
         background_appearance: WindowBackgroundAppearance,
     ) -> Result<()> {
-        crate::fast::instance_buffers::begin_frame(self)?;
-        crate::fast::layers::raster::rasterize_tiles(self, scene)?;
-        crate::fast::path_textures::prepare(self, scene)?;
+        crate::fast::frame::begin(self, scene)?;
         self.pre_draw(&match background_appearance {
             WindowBackgroundAppearance::Opaque => [1.0f32; 4],
             _ => [0.0f32; 4],
         })?;
         self.upload_scene_buffers(scene)?;
-        self.globals.bind_transforms(
-            &self
-                .devices
-                .as_ref()
-                .context("devices missing")?
-                .device_context,
-            &scene.transforms,
-        )?;
         if crate::fast::frame::draw_batches(self, scene)? {
             return Ok(());
         }
@@ -431,8 +398,7 @@ impl DirectXRenderer {
                     self.draw_polychrome_sprites(texture_id, range.start, range.len())
                 }
                 PrimitiveBatch::Surfaces(range) => self.draw_surfaces(&scene.surfaces[range]),
-                // External GPU textures are painted by the WGPU renderer.
-                PrimitiveBatch::ExternalTextures(_) => Ok(()),
+                PrimitiveBatch::ExternalTextures(_) => crate::fast::transforms::skip_external(),
             }
             .with_context(|| {
                 format!(
@@ -691,8 +657,7 @@ impl DirectXRenderer {
                 st_position: v.st_position,
                 color: path.color,
                 bounds: path.clipped_bounds(),
-                rounded_bounds: path.content_mask.rounded_bounds,
-                corner_radii: path.content_mask.corner_radii,
+                fast_clip: crate::fast::path_textures::RoundedClip::of(&path.content_mask),
             }));
         }
 
@@ -740,12 +705,12 @@ impl DirectXRenderer {
         // disjoint, so we can copy each path's bounds individually. If this
         // batch combines different draw orders, we perform a single copy
         // for a minimal spanning rect.
-        let mut sprites = if paths.last().unwrap().order == first_path.order {
+        let sprites = if paths.last().unwrap().order == first_path.order {
             paths
                 .iter()
                 .map(|path| PathSprite {
                     bounds: path.clipped_bounds(),
-                    region: Default::default(),
+                    fast_region: Default::default(),
                 })
                 .collect::<Vec<_>>()
         } else {
@@ -753,15 +718,12 @@ impl DirectXRenderer {
             for path in paths.iter().skip(1) {
                 bounds = bounds.union(&path.clipped_bounds());
             }
-            vec![PathSprite {
-                bounds,
-                region: Default::default(),
-            }]
+            vec![crate::fast::path_textures::sprite(bounds)]
         };
 
         let devices = self.devices.as_ref().context("devices missing")?;
         let resources = self.resources.as_ref().context("resources missing")?;
-        crate::fast::path_textures::set_regions(&mut sprites, self);
+        let sprites = crate::fast::path_textures::with_regions(sprites, self);
         self.pipelines.path_sprite_pipeline.update_buffer(
             &devices.device,
             &devices.device_context,
@@ -1065,7 +1027,7 @@ impl DirectXRenderPipelines {
             mono_sprites,
             subpixel_sprites,
             poly_sprites,
-            destination_in_blend: create_blend_state_for_destination_in(device)?,
+            fast_destination_in_blend: crate::fast::transforms::destination_in(device)?,
         })
     }
 }
@@ -1116,43 +1078,12 @@ impl DirectXGlobalElements {
             output
         };
 
-        let transform_buffer = create_buffer(device, TRANSFORM_SIZE, TRANSFORM_CAPACITY)?;
-        let transform_view = create_buffer_view(device, &transform_buffer)?;
-        let filter_buffer = create_buffer(device, FILTER_SIZE, TRANSFORM_CAPACITY)?;
-        let filter_view = create_buffer_view(device, &filter_buffer)?;
-
         Ok(Self {
             global_params_buffer,
             batch_params_buffer,
             sampler,
-            transform_buffer,
-            transform_view,
-            filter_buffer,
-            filter_view,
+            fast_transforms: crate::fast::transforms::Buffers::new(device)?,
         })
-    }
-
-    /// Writes the scene's transform table and binds it for the vertex stage.
-    pub(crate) fn bind_transforms(
-        &self,
-        device_context: &ID3D11DeviceContext,
-        table: &gpui::TransformTable,
-    ) -> Result<()> {
-        let entries = table.entries();
-        let count = entries.len().min(TRANSFORM_CAPACITY);
-        if count > 0 {
-            update_buffer(device_context, &self.transform_buffer, &entries[..count])?;
-            update_buffer(
-                device_context,
-                &self.filter_buffer,
-                &table.filters()[..count],
-            )?;
-        }
-        unsafe {
-            device_context.VSSetShaderResources(2, Some(slice::from_ref(&self.transform_view)));
-            device_context.PSSetShaderResources(3, Some(slice::from_ref(&self.filter_view)));
-        }
-        Ok(())
     }
 }
 
@@ -1196,16 +1127,7 @@ impl<T> PipelineState<T> {
         buffer_size: usize,
         blend_state: ID3D11BlendState,
     ) -> Result<Self> {
-        let (vertex, fragment) =
-            crate::fast::shared_device::shaders(device, shader_module, || {
-                let raw_shader = RawShaderBytes::new(shader_module, ShaderTarget::Vertex)?;
-                let vertex = create_vertex_shader(device, raw_shader.as_bytes())?;
-                let raw_shader = RawShaderBytes::new(shader_module, ShaderTarget::Fragment)?;
-                Ok((
-                    vertex,
-                    create_fragment_shader(device, raw_shader.as_bytes())?,
-                ))
-            })?;
+        let (vertex, fragment) = crate::fast::shared_device::shaders(device, shader_module)?;
         let buffer = create_buffer(device, std::mem::size_of::<T>(), buffer_size)?;
         let view = create_buffer_view(device, &buffer)?;
 
@@ -1228,7 +1150,7 @@ impl<T> PipelineState<T> {
         device_context: &ID3D11DeviceContext,
         data: &[T],
     ) -> Result<()> {
-        self.fast_use.note(data.len());
+        crate::fast::buffer_shrink::Use::note(&mut self.fast_use, data.len());
         if self.buffer_size < data.len() {
             let element_size = std::mem::size_of::<T>();
             let required_size = std::mem::size_of_val(data);
@@ -1369,15 +1291,14 @@ pub(crate) struct PathRasterizationSprite {
     pub(crate) st_position: Point<f32>,
     pub(crate) color: Background,
     pub(crate) bounds: Bounds<ScaledPixels>,
-    pub(crate) rounded_bounds: Bounds<ScaledPixels>,
-    pub(crate) corner_radii: Corners<ScaledPixels>,
+    pub(crate) fast_clip: crate::fast::path_textures::RoundedClip,
 }
 
 #[derive(Clone, Copy)]
 #[repr(C)]
 pub(crate) struct PathSprite {
     pub(crate) bounds: Bounds<ScaledPixels>,
-    pub(crate) region: Bounds<ScaledPixels>,
+    pub(crate) fast_region: Bounds<ScaledPixels>,
 }
 
 impl Drop for DirectXRenderer {
@@ -1468,11 +1389,10 @@ fn create_resources(
 )> {
     let (render_target, render_target_view) =
         create_render_target_and_its_view(swap_chain, &devices.device)?;
-    let (path_width, path_height) = crate::fast::path_textures::PLACEHOLDER;
     let (path_intermediate_texture, path_intermediate_srv) =
-        create_path_intermediate_texture(&devices.device, path_width, path_height)?;
+        crate::fast::path_textures::placeholder(&devices.device)?;
     let (path_intermediate_msaa_texture, path_intermediate_msaa_view) =
-        create_path_intermediate_msaa_texture_and_view(&devices.device, path_width, path_height)?;
+        crate::fast::path_textures::placeholder_msaa(&devices.device)?;
     let viewport = D3D11_VIEWPORT {
         TopLeftX: 0.0,
         TopLeftY: 0.0,
@@ -1609,23 +1529,6 @@ fn create_blend_state(device: &ID3D11Device) -> Result<ID3D11BlendState> {
     }
 }
 
-fn create_blend_state_for_destination_in(device: &ID3D11Device) -> Result<ID3D11BlendState> {
-    let mut desc = D3D11_BLEND_DESC::default();
-    desc.RenderTarget[0].BlendEnable = true.into();
-    desc.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
-    desc.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
-    desc.RenderTarget[0].SrcBlend = D3D11_BLEND_ZERO;
-    desc.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ZERO;
-    desc.RenderTarget[0].DestBlend = D3D11_BLEND_SRC_ALPHA;
-    desc.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_SRC_ALPHA;
-    desc.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8;
-    unsafe {
-        let mut state = None;
-        device.CreateBlendState(&desc, Some(&mut state))?;
-        Ok(state.unwrap())
-    }
-}
-
 #[inline]
 fn create_blend_state_for_subpixel_rendering(device: &ID3D11Device) -> Result<ID3D11BlendState> {
     let mut desc = D3D11_BLEND_DESC::default();
@@ -1751,7 +1654,7 @@ pub(crate) fn create_buffer_view(
 }
 
 #[inline]
-fn update_buffer<T>(
+pub(crate) fn update_buffer<T>(
     device_context: &ID3D11DeviceContext,
     buffer: &ID3D11Buffer,
     data: &[T],

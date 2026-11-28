@@ -7,7 +7,6 @@
 //! the frame: the same texture can be painted more than once (a video shown
 //! in two places), and every draw needs its own bounds.
 
-use crate::fast::pass_state::PassState;
 use crate::wgpu_renderer::{SurfaceParams, WgpuBindGroupLayouts, WgpuPipelines};
 use collections::FxHashMap;
 #[cfg(not(target_family = "wasm"))]
@@ -198,7 +197,7 @@ impl ExternalTextures {
     pub(crate) fn draw(
         &self,
         pass: &mut wgpu::RenderPass<'_>,
-        bound: &mut PassState,
+        bound: &mut crate::fast::pass_state::PassState,
         pipelines: &WgpuPipelines,
         globals: &wgpu::BindGroup,
         paints: &[PaintExternalTexture],

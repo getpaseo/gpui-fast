@@ -4,10 +4,25 @@
 //! Windows it only ever maximized, so a window could not be restored through
 //! it.
 
-use windows::Win32::UI::WindowsAndMessaging::{SHOW_WINDOW_CMD, SW_MAXIMIZE, SW_RESTORE};
+use gpui_util::ResultExt;
+use windows::Win32::{
+    Foundation::HWND,
+    UI::WindowsAndMessaging::{
+        IsZoomed, SHOW_WINDOW_CMD, SW_MAXIMIZE, SW_RESTORE, ShowWindowAsync,
+    },
+};
 
 pub(crate) fn command(zoomed: bool) -> SHOW_WINDOW_CMD {
     if zoomed { SW_RESTORE } else { SW_MAXIMIZE }
+}
+
+/// Maximizes the window, or restores it when it is already zoomed.
+pub(crate) fn toggle(hwnd: HWND) {
+    unsafe {
+        ShowWindowAsync(hwnd, command(IsZoomed(hwnd).as_bool()))
+            .ok()
+            .log_err();
+    }
 }
 
 #[cfg(test)]

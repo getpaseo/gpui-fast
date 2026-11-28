@@ -53,8 +53,6 @@ use collections::FxHashMap;
 use futures::channel::oneshot;
 #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
 use image::RgbaImage;
-#[cfg(feature = "image-gif")]
-use image::codecs::gif::GifDecoder;
 use image::codecs::webp::WebPDecoder;
 use image::{DynamicImage, Frame, Rgba};
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
@@ -1332,23 +1330,17 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn draw_composed(&self, scene: crate::fast::composition::ComposedScene<'_>) {
         crate::fast::composition::draw_uncomposed(self, scene)
     }
+    fn schedule_frame(&self) {}
     fn enable_window_composition(&self) -> Result<()> {
         crate::fast::composition::unsupported("window composition")
     }
+    fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas>;
+    fn is_subpixel_rendering_supported(&self) -> bool;
     fn create_native_surface(
         &self,
     ) -> Result<Rc<dyn crate::fast::composition::PlatformSurfaceAttachment>> {
         crate::fast::composition::unsupported("native surface portals")
     }
-    fn set_composition_order(
-        &self,
-        _fast_surfaces: &[crate::fast::composition::PlatformCompositionSurface],
-    ) -> Result<()> {
-        crate::fast::composition::unsupported("surface ordering")
-    }
-    fn schedule_frame(&self) {}
-    fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas>;
-    fn is_subpixel_rendering_supported(&self) -> bool;
 
     // macOS specific methods
     fn get_title(&self) -> String {
@@ -1418,34 +1410,24 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     }
     fn set_client_inset(&self, _inset: Pixels) {}
     fn set_client_corner_radii(&self, _radii: Corners<Pixels>) {}
-    fn gpu_specs(&self) -> Option<GpuSpecs>;
-
-    /// What this platform can import from dma-bufs, if anything. Defaults to
-    /// `None`: no import support.
     fn dmabuf_capabilities(&self) -> Option<crate::DmaBufCapabilities> {
-        None
+        crate::fast::misc::platform_defaults::dmabuf_capabilities()
     }
-
-    /// Imports a dma-buf as a GPU texture the renderer can paint. Platforms
-    /// without import support refuse.
-    fn import_dmabuf(
-        &mut self,
-        _descriptor: crate::DmaBufDescriptor,
-    ) -> anyhow::Result<crate::ExternalTexture> {
-        anyhow::bail!("dma-buf import is not supported on this platform")
-    }
-
-    /// Uploads BGRA pixels into a standalone GPU texture. Platforms without a
-    /// renderer that can sample external textures refuse.
-    fn external_texture_from_rgba(
-        &mut self,
-        _size: Size<u32>,
-        _bgra: &[u8],
-    ) -> anyhow::Result<crate::ExternalTexture> {
-        anyhow::bail!("external textures are not supported on this platform")
+    fn gpu_specs(&self) -> Option<GpuSpecs>;
+    fn set_composition_order(
+        &self,
+        _fast_surfaces: &[crate::fast::composition::PlatformCompositionSurface],
+    ) -> Result<()> {
+        crate::fast::composition::unsupported("surface ordering")
     }
 
     fn update_ime_position(&self, _bounds: Bounds<Pixels>);
+    fn import_dmabuf(
+        &mut self,
+        descriptor: crate::DmaBufDescriptor,
+    ) -> anyhow::Result<crate::ExternalTexture> {
+        crate::fast::misc::platform_defaults::import_dmabuf(descriptor)
+    }
 
     // Mobile platform methods.
 
@@ -1461,6 +1443,13 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     /// `WindowInsetsAnimation` progress; on iOS the platform interpolates
     /// the keyboard animation curve on frame ticks) and is exact at rest.
     fn on_insets_changed(&self, _callback: Box<dyn FnMut(WindowInsets)>) {}
+    fn external_texture_from_rgba(
+        &mut self,
+        size: Size<u32>,
+        bgra: &[u8],
+    ) -> anyhow::Result<crate::ExternalTexture> {
+        crate::fast::misc::platform_defaults::external_texture_from_rgba(size, bgra)
+    }
 
     /// Sets the handler for the system back action (Android back
     /// button/gesture; no source on iOS or desktop).
@@ -1502,7 +1491,6 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn render_to_image(&self, _scene: &Scene) -> Result<RgbaImage> {
         anyhow::bail!("render_to_image not implemented for this platform")
     }
-
     #[cfg(any(test, feature = "test-support"))]
     fn render_region_to_image(
         &self,
@@ -1522,8 +1510,7 @@ pub trait PlatformHeadlessRenderer {
         scene: &Scene,
         size: Size<DevicePixels>,
     ) -> Result<RgbaImage>;
-
-    /// Render only `region` of the frame: the same pixels as that part of `render_scene_to_image`'s.
+    /// Render only `region` of the frame.
     fn render_scene_region_to_image(
         &mut self,
         scene: &Scene,
@@ -3450,7 +3437,7 @@ pub(crate) fn decode_static_image_from_decoder(
     Ok(SmallVec::from_elem(Frame::new(data), 1))
 }
 
-fn decode_animated_frames<'a>(
+pub(crate) fn decode_animated_frames<'a>(
     decoder: impl image::AnimationDecoder<'a>,
     format_name: &str,
 ) -> Result<SmallVec<[Frame; 1]>> {
@@ -3478,15 +3465,8 @@ fn decode_animated_frames<'a>(
     Ok(frames)
 }
 
-#[cfg(feature = "image-gif")]
 pub(crate) fn decode_gif_image(bytes: &[u8]) -> Result<SmallVec<[Frame; 1]>> {
-    let decoder = GifDecoder::new(Cursor::new(bytes))?;
-    decode_animated_frames(decoder, "GIF")
-}
-
-#[cfg(not(feature = "image-gif"))]
-pub(crate) fn decode_gif_image(_: &[u8]) -> Result<SmallVec<[Frame; 1]>> {
-    anyhow::bail!("this build of GPUI doesn't read GIF: enable its `image-gif` feature")
+    crate::fast::image_formats::decode_gif(bytes)
 }
 
 pub(crate) fn decode_webp_image(bytes: &[u8]) -> Result<SmallVec<[Frame; 1]>> {

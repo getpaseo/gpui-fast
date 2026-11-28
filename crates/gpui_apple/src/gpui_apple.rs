@@ -10,6 +10,7 @@ pub mod display_link;
 mod fast;
 pub mod keychain;
 mod metal_atlas;
+#[path = "fast/metal_renderer.rs"]
 pub mod metal_renderer;
 pub mod process_info;
 

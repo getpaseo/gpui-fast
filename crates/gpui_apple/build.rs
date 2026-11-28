@@ -47,7 +47,7 @@ mod apple_build {
             "Pixels".into(),
             "PointF".into(),
             "Hsla".into(),
-            "ClipMask".into(),
+            crate::fast_rounded_clip_shader::CLIP_MASK.into(),
             "Uniforms".into(),
             "AtlasTile".into(),
             "PathRasterizationInputIndex".into(),
@@ -77,7 +77,8 @@ mod apple_build {
 
         // Source files from gpui that define types used in shaders
         let gpui_src_paths = [
-            gpui_dir.join("src/scene.rs"),
+            gpui_dir.join(crate::fast_rounded_clip_shader::SCENE_SOURCE),
+            gpui_dir.join(crate::fast_rounded_clip_shader::CLIP_MASK_SOURCE),
             gpui_dir.join("src/geometry.rs"),
             gpui_dir.join("src/color.rs"),
             gpui_dir.join("src/window.rs"),
@@ -85,7 +86,7 @@ mod apple_build {
         ];
 
         // Source files from this crate
-        let local_src_paths = [crate_dir.join("src/metal_renderer.rs")];
+        let local_src_paths = [crate_dir.join(crate::fast_rounded_clip_shader::RENDERER_SOURCE)];
 
         for src_path in gpui_src_paths.iter().chain(local_src_paths.iter()) {
             println!("cargo:rerun-if-changed={}", src_path.display());
@@ -122,7 +123,7 @@ mod apple_build {
             std::fs::write(&out_path, stitched_contents)?;
             Ok(out_path)
         }
-        let shader_source_path = "./src/shaders.metal";
+        let shader_source_path = crate::fast_rounded_clip_shader::SHADER_SOURCE;
         let shader_path = PathBuf::from(shader_source_path);
         stitch_header(header_path, &shader_path).unwrap();
         println!("cargo:rerun-if-changed={shader_source_path}");
@@ -160,7 +161,7 @@ mod apple_build {
             OsString::from(sdk)
         };
 
-        let shader_path = "./src/shaders.metal";
+        let shader_path = crate::fast_rounded_clip_shader::SHADER_SOURCE;
         let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
         let air_output_path = out_dir.join("shaders.air");
         let metallib_output_path = out_dir.join("shaders.metallib");

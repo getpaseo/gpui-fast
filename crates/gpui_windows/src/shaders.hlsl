@@ -15,8 +15,6 @@ cbuffer BatchParams: register(b1) {
 };
 
 Texture2D<float4> t_sprite: register(t0);
-// A copy of the target, which a blended sprite is combined with.
-Texture2D<float4> t_backdrop: register(t4);
 SamplerState s_sprite: register(s0);
 
 struct SubpixelSpriteFragmentOutput {
@@ -34,12 +32,6 @@ struct Corners {
     float top_right;
     float bottom_right;
     float bottom_left;
-};
-
-struct ContentMask {
-    Bounds bounds;
-    Bounds rounded_bounds;
-    Corners corner_radii;
 };
 
 struct Edges {
@@ -294,65 +286,6 @@ float4 to_device_position_transformed(float2 unit_vertex, Bounds bounds,
     return float4(device_position, 0.0, 1.0);
 }
 
-StructuredBuffer<TransformationMatrix> transforms: register(t2);
-
-// Index 0 is the identity and the table is not read for it.
-TransformationMatrix transform_at(uint index) {
-    if (index == 0u) {
-        TransformationMatrix identity;
-        identity.rotation_scale = float2x2(1.0, 0.0, 0.0, 1.0);
-        identity.translation = float2(0.0, 0.0);
-        return identity;
-    }
-    return transforms[index];
-}
-
-
-struct ColorFilter {
-    float4 c0;
-    float4 c1;
-    float4 c2;
-    float4 c3;
-    float4 c4;
-};
-
-StructuredBuffer<ColorFilter> color_filters: register(t3);
-
-// Runs the colour filter at `index` over a fragment colour. The blend state
-// uses the source alpha, so the colour is not premultiplied and the matrix
-// applies to it as it is.
-float4 apply_color_filter(uint index, float4 c) {
-    if (index == 0u || c.a <= 0.0) {
-        return c;
-    }
-    ColorFilter f = color_filters[index];
-    float4 result;
-    result.r = dot(c, f.c0) + f.c1.x;
-    result.g = dot(c, float4(f.c1.y, f.c1.z, f.c1.w, f.c2.x)) + f.c2.y;
-    result.b = dot(c, float4(f.c2.z, f.c2.w, f.c3.x, f.c3.y)) + f.c3.z;
-    result.a = dot(c, float4(f.c3.w, f.c4.x, f.c4.y, f.c4.z)) + f.c4.w;
-    return saturate(result);
-}
-
-float2 apply_transform(TransformationMatrix transformation, float2 position) {
-    return mul(position, transformation.rotation_scale) + transformation.translation;
-}
-
-// How far past a primitive's bounds, in its own space, to cover so that an
-// edge antialiased in the fragment stage is not cut off: about a pixel.
-float transform_margin(TransformationMatrix transformation) {
-    float2x2 m = transformation.rotation_scale;
-    float determinant = abs(m[0][0] * m[1][1] - m[0][1] * m[1][0]);
-    return min(1.5 / sqrt(max(determinant, 1e-4)), 16.0);
-}
-
-// Where the fragment is in the space its primitive's bounds and mask are in:
-// the device position when there is no transform, which keeps untransformed
-// drawing identical to what it was, and the interpolated local position otherwise.
-float2 fragment_position(float4 position, float2 local_position, uint transform_index) {
-    return transform_index == 0u ? position.xy : local_position;
-}
-
 // Implementation of quad signed distance field
 float quad_sdf_impl(float2 corner_center_to_point, float corner_radius) {
     if (corner_radius == 0.0) {
@@ -371,15 +304,6 @@ float quad_sdf_impl(float2 corner_center_to_point, float corner_radius) {
     }
 }
 
-// The coverage of `position` by a rounded clip: 1 inside it, or with no radii
-// at all, falling to 0 across one pixel at its edge. The rectangle itself is
-// cut by the clip distances.
-float rounded_clip_alpha(float2 position, Bounds bounds, Corners corner_radii);
-
-float content_mask_alpha(float2 position, ContentMask mask) {
-    return rounded_clip_alpha(position, mask.rounded_bounds, mask.corner_radii);
-}
-
 float quad_sdf(float2 pt, Bounds bounds, Corners corner_radii) {
     float2 half_size = bounds.size / 2.;
     float2 center = bounds.origin + half_size;
@@ -388,14 +312,6 @@ float quad_sdf(float2 pt, Bounds bounds, Corners corner_radii) {
     float2 corner_to_point = abs(center_to_point) - half_size;
     float2 corner_center_to_point = corner_to_point + corner_radius;
     return quad_sdf_impl(corner_center_to_point, corner_radius);
-}
-
-float rounded_clip_alpha(float2 position, Bounds bounds, Corners corner_radii) {
-    if (corner_radii.top_left == 0. && corner_radii.top_right == 0. &&
-        corner_radii.bottom_right == 0. && corner_radii.bottom_left == 0.) {
-        return 1.;
-    }
-    return saturate(0.5 - quad_sdf(position, bounds, corner_radii));
 }
 
 GradientColor prepare_gradient_color(uint tag, uint color_space, Hsla solid, LinearColorStop colors[2]) {
@@ -481,7 +397,7 @@ float4 gradient_color(Background background,
             // ±2/255 for RGB (enough for dark-on-dark compositing),
             // ±3/255 for alpha (needs more because alpha × dark color = tiny steps).
             {
-                float2 seed = (position - bounds.origin) * 0.6180339887; // golden ratio spread
+                float2 seed = position * 0.6180339887; // golden ratio spread
                 float r1 = frac(sin(dot(seed, float2(12.9898, 78.233))) * 43758.5453);
                 float r2 = frac(sin(dot(seed, float2(39.3460, 11.135))) * 24634.6345);
                 float tri = r1 + r2 - 1.0; // triangular PDF, range [-1, +1]
@@ -584,10 +500,9 @@ float quarter_ellipse_sdf(float2 pt, float2 radii) {
 
 struct Quad {
     uint order;
-    // The border style in the low 8 bits, the transform index above them.
-    uint border_style_and_transform;
+    uint border_style;
     Bounds bounds;
-    ContentMask content_mask;
+    Bounds content_mask;
     Background background;
     Hsla border_color;
     Corners corner_radii;
@@ -601,7 +516,6 @@ struct QuadVertexOutput {
     nointerpolation float4 background_solid: COLOR1;
     nointerpolation float4 background_color0: COLOR2;
     nointerpolation float4 background_color1: COLOR3;
-    float2 local_position: TEXCOORD2;
     float4 clip_distance: SV_ClipDistance;
 };
 
@@ -612,7 +526,6 @@ struct QuadFragmentInput {
     nointerpolation float4 background_solid: COLOR1;
     nointerpolation float4 background_color0: COLOR2;
     nointerpolation float4 background_color1: COLOR3;
-    float2 local_position: TEXCOORD2;
 };
 
 StructuredBuffer<Quad> quads: register(t1);
@@ -621,18 +534,7 @@ QuadVertexOutput quad_vertex(uint vertex_id: SV_VertexID, uint instance_id: SV_I
     float2 unit_vertex = float2(float(vertex_id & 1u), 0.5 * float(vertex_id & 2u));
     uint quad_id = batch_start_index + instance_id;
     Quad quad = quads[quad_id];
-    uint transform_index = quad.border_style_and_transform >> 8u;
-    TransformationMatrix transformation = transform_at(transform_index);
-    // A transformed quad covers a margin around its bounds, so the edge the
-    // fragment stage antialiases is not cut off by the triangles.
-    Bounds bounds = quad.bounds;
-    if (transform_index != 0u) {
-        float margin = transform_margin(transformation);
-        bounds.origin -= margin;
-        bounds.size += 2.0 * margin;
-    }
-    float2 local_position = unit_vertex * bounds.size + bounds.origin;
-    float4 device_position = to_device_position_transformed(unit_vertex, bounds, transformation);
+    float4 device_position = to_device_position(unit_vertex, quad.bounds);
 
     GradientColor gradient = prepare_gradient_color(
         quad.background.tag,
@@ -640,7 +542,7 @@ QuadVertexOutput quad_vertex(uint vertex_id: SV_VertexID, uint instance_id: SV_I
         quad.background.solid,
         quad.background.colors
     );
-    float4 clip_distance = distance_from_clip_rect_impl(local_position, quad.content_mask.bounds);
+    float4 clip_distance = distance_from_clip_rect(unit_vertex, quad.bounds, quad.content_mask);
     float4 border_color = hsla_to_rgba(quad.border_color);
 
     QuadVertexOutput output;
@@ -650,17 +552,13 @@ QuadVertexOutput quad_vertex(uint vertex_id: SV_VertexID, uint instance_id: SV_I
     output.background_solid = gradient.solid;
     output.background_color0 = gradient.color0;
     output.background_color1 = gradient.color1;
-    output.local_position = local_position;
     output.clip_distance = clip_distance;
     return output;
 }
 
-float4 quad_fragment_body(QuadFragmentInput input) {
+float4 quad_fragment(QuadFragmentInput input): SV_Target {
     Quad quad = quads[input.quad_id];
-    uint transform_index = quad.border_style_and_transform >> 8u;
-    float2 frag_pos = fragment_position(input.position, input.local_position, transform_index);
-    float mask_alpha = content_mask_alpha(frag_pos, quad.content_mask);
-    float4 background_color = gradient_color(quad.background, frag_pos, quad.bounds,
+    float4 background_color = gradient_color(quad.background, input.position.xy, quad.bounds,
     input.background_solid, input.background_color0, input.background_color1);
 
     bool unrounded = quad.corner_radii.top_left == 0.0 &&
@@ -673,13 +571,13 @@ float4 quad_fragment_body(QuadFragmentInput input) {
         quad.border_widths.left == 0.0 &&
         quad.border_widths.right == 0.0 &&
         quad.border_widths.bottom == 0.0 &&
-        unrounded && transform_index == 0u) {
-        return background_color * float4(1., 1., 1., mask_alpha);
+        unrounded) {
+        return background_color;
     }
 
     float2 size = quad.bounds.size;
     float2 half_size = size / 2.;
-    float2 the_point = frag_pos - quad.bounds.origin;
+    float2 the_point = input.position.xy - quad.bounds.origin;
     float2 center_to_point = the_point - half_size;
 
     // Signed distance field threshold for inclusion of pixels. 0.5 is the
@@ -733,7 +631,7 @@ float4 quad_fragment_body(QuadFragmentInput input) {
 
     // Fast path for points that must be part of the background
     if (is_within_inner_straight_border && !is_near_rounded_corner) {
-        return background_color * float4(1., 1., 1., mask_alpha);
+        return background_color;
     }
 
     // Signed distance of the point to the outside edge of the quad's border
@@ -770,7 +668,7 @@ float4 quad_fragment_body(QuadFragmentInput input) {
     if (border_sdf < antialias_threshold) {
         float4 border_color = input.border_color;
         // Dashed border logic when border_style == 1
-        if ((quad.border_style_and_transform & 0xffu) == 1u) {
+        if (quad.border_style == 1) {
             // Position along the perimeter in "dash space", where each dash
             // period has length 1
             float t = 0.0;
@@ -946,11 +844,7 @@ float4 quad_fragment_body(QuadFragmentInput input) {
                     saturate(antialias_threshold - inner_sdf));
     }
 
-    return color * float4(1.0, 1.0, 1.0, saturate(antialias_threshold - outer_sdf) * mask_alpha);
-}
-
-float4 quad_fragment(QuadFragmentInput input): SV_Target {
-    return apply_color_filter(quads[input.quad_id].border_style_and_transform >> 8u, quad_fragment_body(input));
+    return color * float4(1.0, 1.0, 1.0, saturate(antialias_threshold - outer_sdf));
 }
 
 /*
@@ -964,19 +858,18 @@ struct Shadow {
     float blur_radius;
     Bounds bounds;
     Corners corner_radii;
-    ContentMask content_mask;
+    Bounds content_mask;
     Hsla color;
     Bounds element_bounds;
     Corners element_corner_radii;
     uint inset;
-    uint transform_index;
+    uint pad; // align to 8 bytes
 };
 
 struct ShadowVertexOutput {
     nointerpolation uint shadow_id: TEXCOORD0;
     float4 position: SV_Position;
     nointerpolation float4 color: COLOR;
-    float2 local_position: TEXCOORD1;
     float4 clip_distance: SV_ClipDistance;
 };
 
@@ -984,7 +877,6 @@ struct ShadowFragmentInput {
   nointerpolation uint shadow_id: TEXCOORD0;
   float4 position: SV_Position;
   nointerpolation float4 color: COLOR;
-  float2 local_position: TEXCOORD1;
 };
 
 StructuredBuffer<Shadow> shadows: register(t1);
@@ -1005,14 +897,12 @@ ShadowVertexOutput shadow_vertex(uint vertex_id: SV_VertexID, uint instance_id: 
         bounds.size += 2.0 * margin;
     }
 
-    float2 local_position = unit_vertex * bounds.size + bounds.origin;
-    float4 device_position = to_device_position_transformed(unit_vertex, bounds, transform_at(shadow.transform_index));
-    float4 clip_distance = distance_from_clip_rect_impl(local_position, shadow.content_mask.bounds);
+    float4 device_position = to_device_position(unit_vertex, bounds);
+    float4 clip_distance = distance_from_clip_rect(unit_vertex, bounds, shadow.content_mask);
     float4 color = hsla_to_rgba(shadow.color);
 
     ShadowVertexOutput output;
     output.position = device_position;
-    output.local_position = local_position;
     output.color = color;
     output.shadow_id = shadow_id;
     output.clip_distance = clip_distance;
@@ -1020,18 +910,17 @@ ShadowVertexOutput shadow_vertex(uint vertex_id: SV_VertexID, uint instance_id: 
     return output;
 }
 
-float4 shadow_fragment_body(ShadowFragmentInput input) {
+float4 shadow_fragment(ShadowFragmentInput input): SV_TARGET {
     Shadow shadow = shadows[input.shadow_id];
-    float2 frag_pos = fragment_position(input.position, input.local_position, shadow.transform_index);
 
     float2 half_size = shadow.bounds.size / 2.;
     float2 center = shadow.bounds.origin + half_size;
-    float2 point0 = frag_pos - center;
+    float2 point0 = input.position.xy - center;
     float corner_radius = pick_corner_radius(point0, shadow.corner_radii);
 
     float alpha;
     if (shadow.blur_radius == 0.) {
-        float distance = quad_sdf(frag_pos, shadow.bounds, shadow.corner_radii);
+        float distance = quad_sdf(input.position.xy, shadow.bounds, shadow.corner_radii);
         alpha = saturate(0.5 - distance);
     } else {
         // The signal is only non-zero in a limited range, so don't waste samples
@@ -1056,24 +945,12 @@ float4 shadow_fragment_body(ShadowFragmentInput input) {
         // The inset shadow is the complement of the (blurred) hole rect, clipped to the element.
         // `saturate(0.5 - d)` gives a 1-pixel antialiased edge: d <= -0.5 -> 1, d >= 0.5 -> 0.
         alpha = 1.0 - alpha;
-        float element_distance = quad_sdf(frag_pos, shadow.element_bounds,
+        float element_distance = quad_sdf(input.position.xy, shadow.element_bounds,
                                           shadow.element_corner_radii);
         alpha *= saturate(0.5 - element_distance);
     }
 
-    {
-        // Interleaved gradient noise, triangular over about +-1/255.
-        float2 p = frag_pos - shadow.bounds.origin;
-        float a = frac(52.9829189 * frac(dot(p, float2(0.06711056, 0.00583715))));
-        float b = frac(52.9829189 * frac(dot(p + 0.5, float2(0.06711056, 0.00583715))));
-        alpha = max(alpha + (a + b - 1.0) / 255.0 * min(alpha * 2.0, 1.0), 0.0);
-    }
-    alpha *= content_mask_alpha(frag_pos, shadow.content_mask);
     return input.color * float4(1., 1., 1., alpha);
-}
-
-float4 shadow_fragment(ShadowFragmentInput input): SV_Target {
-    return apply_color_filter(shadows[input.shadow_id].transform_index, shadow_fragment_body(input));
 }
 
 /*
@@ -1087,8 +964,6 @@ struct PathRasterizationSprite {
     float2 st_position;
     Background color;
     Bounds bounds;
-    Bounds rounded_bounds;
-    Corners corner_radii;
 };
 
 StructuredBuffer<PathRasterizationSprite> path_rasterization_sprites: register(t1);
@@ -1141,7 +1016,6 @@ float4 path_rasterization_fragment(PathFragmentInput input): SV_Target {
 
     float4 color = gradient_color(background, input.position.xy, bounds,
         gradient.solid, gradient.color0, gradient.color1);
-    alpha *= rounded_clip_alpha(input.position.xy, sprite.rounded_bounds, sprite.corner_radii);
     return float4(color.rgb * color.a * alpha, alpha * color.a);
 }
 
@@ -1153,8 +1027,6 @@ float4 path_rasterization_fragment(PathFragmentInput input): SV_Target {
 
 struct PathSprite {
     Bounds bounds;
-    // The part of the viewport the path texture covers; a zero size means all of it.
-    Bounds region;
 };
 
 struct PathSpriteVertexOutput {
@@ -1172,8 +1044,7 @@ PathSpriteVertexOutput path_sprite_vertex(uint vertex_id: SV_VertexID, uint spri
     float4 device_position = to_device_position(unit_vertex, sprite.bounds);
 
     float2 screen_position = sprite.bounds.origin + unit_vertex * sprite.bounds.size;
-    float2 region_size = sprite.region.size.x > 0.0 ? sprite.region.size : global_viewport_size;
-    float2 texture_coords = (screen_position - sprite.region.origin) / region_size;
+    float2 texture_coords = screen_position / global_viewport_size;
 
     PathSpriteVertexOutput output;
     output.position = device_position;
@@ -1193,9 +1064,9 @@ float4 path_sprite_fragment(PathSpriteVertexOutput input): SV_Target {
 
 struct Underline {
     uint order;
-    uint transform_index;
+    uint pad;
     Bounds bounds;
-    ContentMask content_mask;
+    Bounds content_mask;
     Hsla color;
     float thickness;
     uint wavy;
@@ -1205,7 +1076,6 @@ struct UnderlineVertexOutput {
   nointerpolation uint underline_id: TEXCOORD0;
   float4 position: SV_Position;
   nointerpolation float4 color: COLOR;
-  float2 local_position: TEXCOORD1;
   float4 clip_distance: SV_ClipDistance;
 };
 
@@ -1213,7 +1083,6 @@ struct UnderlineFragmentInput {
   nointerpolation uint underline_id: TEXCOORD0;
   float4 position: SV_Position;
   nointerpolation float4 color: COLOR;
-  float2 local_position: TEXCOORD1;
 };
 
 StructuredBuffer<Underline> underlines: register(t1);
@@ -1222,32 +1091,29 @@ UnderlineVertexOutput underline_vertex(uint vertex_id: SV_VertexID, uint instanc
     float2 unit_vertex = float2(float(vertex_id & 1u), 0.5 * float(vertex_id & 2u));
     uint underline_id = batch_start_index + instance_id;
     Underline underline = underlines[underline_id];
-    float2 local_position = unit_vertex * underline.bounds.size + underline.bounds.origin;
-    float4 device_position = to_device_position_transformed(unit_vertex, underline.bounds, transform_at(underline.transform_index));
-    float4 clip_distance = distance_from_clip_rect_impl(local_position, underline.content_mask.bounds);
+    float4 device_position = to_device_position(unit_vertex, underline.bounds);
+    float4 clip_distance = distance_from_clip_rect(unit_vertex, underline.bounds,
+                                                    underline.content_mask);
     float4 color = hsla_to_rgba(underline.color);
 
     UnderlineVertexOutput output;
     output.position = device_position;
     output.color = color;
     output.underline_id = underline_id;
-    output.local_position = local_position;
     output.clip_distance = clip_distance;
     return output;
 }
 
-float4 underline_fragment_body(UnderlineFragmentInput input) {
+float4 underline_fragment(UnderlineFragmentInput input): SV_Target {
     const float WAVE_FREQUENCY = 2.0;
     const float WAVE_HEIGHT_RATIO = 0.8;
 
     Underline underline = underlines[input.underline_id];
-    float2 frag_pos = fragment_position(input.position, input.local_position, underline.transform_index);
-    float mask_alpha = content_mask_alpha(frag_pos, underline.content_mask);
     if (underline.wavy) {
         float half_thickness = underline.thickness * 0.5;
         float2 origin = underline.bounds.origin;
 
-        float2 st = ((frag_pos - origin) / underline.bounds.size.y) - float2(0., 0.5);
+        float2 st = ((input.position.xy - origin) / underline.bounds.size.y) - float2(0., 0.5);
         float frequency = (M_PI_F * WAVE_FREQUENCY * underline.thickness) / underline.bounds.size.y;
         float amplitude = (underline.thickness * WAVE_HEIGHT_RATIO) / underline.bounds.size.y;
 
@@ -1259,14 +1125,10 @@ float4 underline_fragment_body(UnderlineFragmentInput input) {
         float distance_from_bottom_border = distance_in_pixels + half_thickness;
         float alpha = saturate(
             0.5 - max(-distance_from_bottom_border, distance_from_top_border));
-        return input.color * float4(1., 1., 1., alpha * mask_alpha);
+        return input.color * float4(1., 1., 1., alpha);
     } else {
-        return input.color * float4(1., 1., 1., mask_alpha);
+        return input.color;
     }
-}
-
-float4 underline_fragment(UnderlineFragmentInput input): SV_Target {
-    return apply_color_filter(underlines[input.underline_id].transform_index, underline_fragment_body(input));
 }
 
 /*
@@ -1277,11 +1139,12 @@ float4 underline_fragment(UnderlineFragmentInput input): SV_Target {
 
 struct MonochromeSprite {
     uint order;
-    uint transform_index;
+    uint pad;
     AtlasTile tile;
     Bounds bounds;
-    ContentMask content_mask;
+    Bounds content_mask;
     Hsla color;
+    TransformationMatrix transformation;
 };
 
 struct MonochromeSpriteVertexOutput {
@@ -1289,8 +1152,6 @@ struct MonochromeSpriteVertexOutput {
     float2 tile_position: POSITION;
     nointerpolation float4 color: COLOR;
     float4 clip_distance: SV_ClipDistance;
-    nointerpolation uint sprite_id: TEXCOORD1;
-    float2 local_position: TEXCOORD2;
 };
 
 struct MonochromeSpriteFragmentInput {
@@ -1298,8 +1159,6 @@ struct MonochromeSpriteFragmentInput {
     float2 tile_position: POSITION;
     nointerpolation float4 color: COLOR;
     float4 clip_distance: SV_ClipDistance;
-    nointerpolation uint sprite_id: TEXCOORD1;
-    float2 local_position: TEXCOORD2;
 };
 
 StructuredBuffer<MonochromeSprite> mono_sprites: register(t1);
@@ -1308,11 +1167,9 @@ MonochromeSpriteVertexOutput monochrome_sprite_vertex(uint vertex_id: SV_VertexI
     float2 unit_vertex = float2(float(vertex_id & 1u), 0.5 * float(vertex_id & 2u));
     uint sprite_id = batch_start_index + instance_id;
     MonochromeSprite sprite = mono_sprites[sprite_id];
-    // The content mask is in the sprite's local space; the table's matrix
-    // places that space on screen.
-    float2 local_position = unit_vertex * sprite.bounds.size + sprite.bounds.origin;
-    float4 device_position = to_device_position_impl(apply_transform(transform_at(sprite.transform_index), local_position));
-    float4 clip_distance = distance_from_clip_rect_impl(local_position, sprite.content_mask.bounds);
+    float4 device_position =
+        to_device_position_transformed(unit_vertex, sprite.bounds, sprite.transformation);
+    float4 clip_distance = distance_from_clip_rect_transformed(unit_vertex, sprite.bounds, sprite.content_mask, sprite.transformation);
     float2 tile_position = to_tile_position(unit_vertex, sprite.tile);
     float4 color = hsla_to_rgba(sprite.color);
 
@@ -1321,22 +1178,13 @@ MonochromeSpriteVertexOutput monochrome_sprite_vertex(uint vertex_id: SV_VertexI
     output.tile_position = tile_position;
     output.color = color;
     output.clip_distance = clip_distance;
-    output.sprite_id = sprite_id;
-    output.local_position = local_position;
     return output;
 }
 
-float4 monochrome_sprite_fragment_body(MonochromeSpriteFragmentInput input) {
+float4 monochrome_sprite_fragment(MonochromeSpriteFragmentInput input): SV_Target {
     float sample = t_sprite.Sample(s_sprite, input.tile_position).r;
     float alpha_corrected = apply_contrast_and_gamma_correction(sample, input.color.rgb, grayscale_enhanced_contrast, gamma_ratios);
-    MonochromeSprite sprite = mono_sprites[input.sprite_id];
-    float2 frag_pos = fragment_position(input.position, input.local_position, sprite.transform_index);
-    float mask_alpha = content_mask_alpha(frag_pos, sprite.content_mask);
-    return float4(input.color.rgb, input.color.a * alpha_corrected * mask_alpha);
-}
-
-float4 monochrome_sprite_fragment(MonochromeSpriteFragmentInput input): SV_Target {
-    return apply_color_filter(mono_sprites[input.sprite_id].transform_index, monochrome_sprite_fragment_body(input));
+    return float4(input.color.rgb, input.color.a * alpha_corrected);
 }
 
 MonochromeSpriteVertexOutput subpixel_sprite_vertex(uint vertex_id: SV_VertexID, uint instance_id: SV_InstanceID) {
@@ -1352,10 +1200,7 @@ SubpixelSpriteFragmentOutput subpixel_sprite_fragment(MonochromeSpriteFragmentIn
 
     SubpixelSpriteFragmentOutput output;
     output.foreground = float4(input.color.rgb, 1.0f);
-    MonochromeSprite sprite = mono_sprites[input.sprite_id];
-    float2 frag_pos = fragment_position(input.position, input.local_position, sprite.transform_index);
-    float mask_alpha = content_mask_alpha(frag_pos, sprite.content_mask);
-    output.alpha = float4(input.color.a * alpha_corrected * mask_alpha, 1.0f);
+    output.alpha = float4(input.color.a * alpha_corrected, 1.0f);
     return output;
 }
 
@@ -1367,12 +1212,12 @@ SubpixelSpriteFragmentOutput subpixel_sprite_fragment(MonochromeSpriteFragmentIn
 
 struct PolychromeSprite {
     uint order;
-    uint transform_index;
+    uint pad;
     AtlasTile tile;
     uint grayscale;
     float opacity;
     Bounds bounds;
-    ContentMask content_mask;
+    Bounds content_mask;
     Corners corner_radii;
 };
 
@@ -1380,7 +1225,6 @@ struct PolychromeSpriteVertexOutput {
     nointerpolation uint sprite_id: TEXCOORD0;
     float4 position: SV_Position;
     float2 tile_position: POSITION;
-    float2 local_position: TEXCOORD1;
     float4 clip_distance: SV_ClipDistance;
 };
 
@@ -1388,7 +1232,6 @@ struct PolychromeSpriteFragmentInput {
     nointerpolation uint sprite_id: TEXCOORD0;
     float4 position: SV_Position;
     float2 tile_position: POSITION;
-    float2 local_position: TEXCOORD1;
 };
 
 StructuredBuffer<PolychromeSprite> poly_sprites: register(t1);
@@ -1397,177 +1240,29 @@ PolychromeSpriteVertexOutput polychrome_sprite_vertex(uint vertex_id: SV_VertexI
     float2 unit_vertex = float2(float(vertex_id & 1u), 0.5 * float(vertex_id & 2u));
     uint sprite_id = batch_start_index + instance_id;
     PolychromeSprite sprite = poly_sprites[sprite_id];
-    TransformationMatrix transformation = transform_at(sprite.transform_index);
-    // A transformed image covers a margin around its bounds for the edge to
-    // antialias into; the image is sampled with the unit vertex stretched to match.
-    Bounds bounds = sprite.bounds;
-    float2 sampled_vertex = unit_vertex;
-    if (sprite.transform_index != 0u) {
-        float margin = transform_margin(transformation);
-        float2 margin_unit = float2(margin, margin) / max(bounds.size, float2(1e-3, 1e-3));
-        sampled_vertex = unit_vertex * (1.0 + 2.0 * margin_unit) - margin_unit;
-        bounds.origin -= margin;
-        bounds.size += 2.0 * margin;
-    }
-    float2 local_position = unit_vertex * bounds.size + bounds.origin;
-    float4 device_position = to_device_position_transformed(unit_vertex, bounds, transformation);
-    float4 clip_distance = distance_from_clip_rect_impl(local_position, sprite.content_mask.bounds);
-    float2 tile_position = to_tile_position(sampled_vertex, sprite.tile);
+    float4 device_position = to_device_position(unit_vertex, sprite.bounds);
+    float4 clip_distance = distance_from_clip_rect(unit_vertex, sprite.bounds,
+                                                    sprite.content_mask);
+    float2 tile_position = to_tile_position(unit_vertex, sprite.tile);
 
     PolychromeSpriteVertexOutput output;
     output.position = device_position;
-    output.local_position = local_position;
     output.tile_position = tile_position;
     output.sprite_id = sprite_id;
     output.clip_distance = clip_distance;
     return output;
 }
 
-
-// CSS compositing's blend functions: `cb` is the backdrop's colour, `cs` the
-// source's, both straight (not premultiplied).
-float blend_hard_light(float cb, float cs) {
-  return cs <= 0.5 ? cb * 2.0 * cs : cb + (2.0 * cs - 1.0) - cb * (2.0 * cs - 1.0);
-}
-
-float blend_soft_light(float cb, float cs) {
-  if (cs <= 0.5) {
-    return cb - (1.0 - 2.0 * cs) * cb * (1.0 - cb);
-  }
-  float d = cb <= 0.25 ? ((16.0 * cb - 12.0) * cb + 4.0) * cb : sqrt(cb);
-  return cb + (2.0 * cs - 1.0) * (d - cb);
-}
-
-float blend_dodge(float cb, float cs) {
-  if (cb == 0.0) { return 0.0; }
-  if (cs >= 1.0) { return 1.0; }
-  return min(1.0, cb / (1.0 - cs));
-}
-
-float blend_burn(float cb, float cs) {
-  if (cb >= 1.0) { return 1.0; }
-  if (cs <= 0.0) { return 0.0; }
-  return 1.0 - min(1.0, (1.0 - cb) / cs);
-}
-
-float blend_lum(float3 c) { return 0.3 * c.r + 0.59 * c.g + 0.11 * c.b; }
-
-float3 blend_clip_color(float3 c) {
-  float l = blend_lum(c);
-  float n = min(min(c.r, c.g), c.b);
-  float x = max(max(c.r, c.g), c.b);
-  if (n < 0.0) { c = l + (c - l) * l / (l - n); }
-  if (x > 1.0) { c = l + (c - l) * (1.0 - l) / (x - l); }
-  return c;
-}
-
-float3 blend_set_lum(float3 c, float l) { return blend_clip_color(c + (l - blend_lum(c))); }
-
-float blend_sat(float3 c) { return max(max(c.r, c.g), c.b) - min(min(c.r, c.g), c.b); }
-
-float3 blend_set_sat(float3 c, float s) {
-  float mx = max(max(c.r, c.g), c.b);
-  float mn = min(min(c.r, c.g), c.b);
-  if (mx <= mn) { return float3(0.0, 0.0, 0.0); }
-  return (c - mn) * s / (mx - mn);
-}
-
-float3 blend_rgb(uint mode, float3 cb, float3 cs) {
-  switch (mode) {
-    case 1u: return cb * cs;
-    case 2u: return cb + cs - cb * cs;
-    case 3u: return float3(blend_hard_light(cs.r, cb.r), blend_hard_light(cs.g, cb.g), blend_hard_light(cs.b, cb.b));
-    case 4u: return min(cb, cs);
-    case 5u: return max(cb, cs);
-    case 6u: return float3(blend_dodge(cb.r, cs.r), blend_dodge(cb.g, cs.g), blend_dodge(cb.b, cs.b));
-    case 7u: return float3(blend_burn(cb.r, cs.r), blend_burn(cb.g, cs.g), blend_burn(cb.b, cs.b));
-    case 8u: return float3(blend_hard_light(cb.r, cs.r), blend_hard_light(cb.g, cs.g), blend_hard_light(cb.b, cs.b));
-    case 9u: return float3(blend_soft_light(cb.r, cs.r), blend_soft_light(cb.g, cs.g), blend_soft_light(cb.b, cs.b));
-    case 10u: return abs(cb - cs);
-    case 11u: return cb + cs - 2.0 * cb * cs;
-    case 12u: return blend_set_lum(blend_set_sat(cs, blend_sat(cb)), blend_lum(cb));
-    case 13u: return blend_set_lum(blend_set_sat(cb, blend_sat(cs)), blend_lum(cb));
-    case 14u: return blend_set_lum(cs, blend_lum(cb));
-    case 15u: return blend_set_lum(cb, blend_lum(cs));
-    default: return cs;
-  }
-}
-
-// The colour to hand the ordinary alpha blend so that it lands on the
-// composite of the source over the backdrop under blend mode `mode`:
-// `(1 - ab) * cs + ab * B(cb, cs)`, where `backdrop` is premultiplied.
-float3 blend_source_color(uint mode, float4 backdrop, float3 cs) {
-  if (mode == 16u) {
-    // Plus-lighter adds to the premultiplied backdrop.
-    return min(cs + backdrop.rgb, float3(1.0, 1.0, 1.0));
-  }
-  float ab = backdrop.a;
-  float3 cb = ab > 0.00001 ? backdrop.rgb / ab : float3(0.0, 0.0, 0.0);
-  return (1.0 - ab) * cs + ab * clamp(blend_rgb(mode, cb, cs), 0.0, 1.0);
-}
-
-// One axis of a gaussian blur of an effect group's texture, within the
-// sprite's tile. The standard deviation is the flag word shifted down eight
-// bits, in sixteenths of a pixel; past 24 taps a side the taps are spread out
-// and the linear filter fills in between.
-float4 blur_taps(float2 uv, PolychromeSprite sprite, bool horizontal) {
-    float2 size;
-    t_sprite.GetDimensions(size.x, size.y);
-    float sigma = max(float(sprite.grayscale >> 8u) / 16.0, 0.001);
-    float step = max(1.0, ceil(sigma * 3.0 / 24.0));
-    int taps = int(ceil(sigma * 3.0 / step));
-    float2 direction = horizontal ? float2(1.0, 0.0) : float2(0.0, 1.0);
-    float2 low = float2(sprite.tile.bounds.origin);
-    float2 high = low + float2(sprite.tile.bounds.size);
-    float4 sum = float4(0.0, 0.0, 0.0, 0.0);
-    float total = 0.0;
-    for (int i = -taps; i <= taps; i++) {
-        float offset = float(i) * step;
-        float weight = exp(-0.5 * offset * offset / (sigma * sigma));
-        float2 p = uv * size + direction * offset;
-        total += weight;
-        if (all(p >= low) && all(p < high)) {
-            sum += weight * t_sprite.SampleLevel(s_sprite, p / size, 0.0);
-        }
-    }
-    return sum / total;
-}
-
-float4 polychrome_sprite_fragment_body(PolychromeSpriteFragmentInput input) {
+float4 polychrome_sprite_fragment(PolychromeSpriteFragmentInput input): SV_Target {
     PolychromeSprite sprite = poly_sprites[input.sprite_id];
-    uint mode = sprite.grayscale & 0xffu;
     float4 sample = t_sprite.Sample(s_sprite, input.tile_position);
-    if (mode == 4u || mode == 5u) {
-        sample = blur_taps(input.tile_position, sprite, mode == 4u);
-    }
-    float2 frag_pos = fragment_position(input.position, input.local_position, sprite.transform_index);
-    float distance = quad_sdf(frag_pos, sprite.bounds, sprite.corner_radii);
+    float distance = quad_sdf(input.position.xy, sprite.bounds, sprite.corner_radii);
 
     float4 color = sample;
-    if (mode >= 2u) {
-        // An effect group's texture holds premultiplied colour.
-        color = float4(color.rgb / max(color.a, 0.00001), color.a);
-        if (mode == 6u) {
-            if ((sprite.grayscale >> 8u) == 17u) {
-                // A mask: the blend state scales the backdrop by this alpha,
-                // which is one where the sprite does not reach.
-                float coverage = saturate(0.5 - distance) *
-                    content_mask_alpha(frag_pos, sprite.content_mask);
-                return float4(0.0, 0.0, 0.0, 1.0 - coverage * (1.0 - sample.a * sprite.opacity));
-            }
-            // Combined with what is beneath by the mode in the high bits.
-            float4 backdrop = t_backdrop.Load(int3(int2(input.position.xy), 0));
-            color = float4(blend_source_color(sprite.grayscale >> 8u, backdrop, color.rgb), color.a);
-        }
-    } else if (sprite.grayscale != 0u) {
+    if (sprite.grayscale != 0u) {
         float3 grayscale = dot(color.rgb, GRAYSCALE_FACTORS);
         color = float4(grayscale, sample.a);
     }
-    color.a *= sprite.opacity * saturate(0.5 - distance) *
-        content_mask_alpha(frag_pos, sprite.content_mask);
+    color.a *= sprite.opacity * saturate(0.5 - distance);
     return color;
-}
-
-float4 polychrome_sprite_fragment(PolychromeSpriteFragmentInput input): SV_Target {
-    return apply_color_filter(poly_sprites[input.sprite_id].transform_index, polychrome_sprite_fragment_body(input));
 }

@@ -48,7 +48,11 @@ use smallvec::SmallVec;
 use std::{borrow::Cow, char, convert::TryFrom, sync::Arc};
 
 #[cfg(target_os = "macos")]
-use {core_foundation::base::CFType, gpui::Hsla, std::sync::OnceLock};
+use {
+    core_foundation::base::CFType,
+    gpui::{Hsla, Rgba},
+    std::sync::OnceLock,
+};
 
 use crate::open_type::apply_features_and_fallbacks;
 
@@ -223,7 +227,7 @@ impl PlatformTextSystem for AppleTextSystem {
 
     #[cfg(target_os = "macos")]
     fn glyph_dilation_for_color(&self, color: Hsla) -> u8 {
-        crate::fast::glyph_coverage::level_for_color(color, font_smoothing_allowed_by_user())
+        crate::fast::glyph_coverage::level(Rgba::from(color), font_smoothing_allowed_by_user())
     }
 }
 
@@ -299,6 +303,32 @@ impl AppleTextSystemState {
                 &font,
             );
             apply_features_and_fallbacks(&mut font, features, fallbacks, &fast_app_fallbacks)?;
+            // This block contains a precautionary fix to guard against loading fonts
+            // that might cause panics due to `.unwrap()`s up the chain.
+            {
+                // We use the 'm' character for text measurements in various spots
+                // (e.g., the editor). However, at time of writing some of those usages
+                // will panic if the font has no 'm' glyph.
+                //
+                // Therefore, we check up front that the font has the necessary glyph.
+                let has_m_glyph = font.glyph_for_char('m').is_some();
+
+                // HACK: The 'Segoe Fluent Icons' font does not have an 'm' glyph,
+                // but we need to be able to load it for rendering Windows icons in
+                // the Storybook (on macOS).
+                let is_segoe_fluent_icons = font.full_name() == "Segoe Fluent Icons";
+
+                if crate::fast::font_fallbacks::skips(!has_m_glyph && !is_segoe_fluent_icons) {
+                    // I spent far too long trying to track down why a font missing the 'm'
+                    // character wasn't loading. This log statement will hopefully save
+                    // someone else from suffering the same fate.
+                    log::warn!(
+                        "font '{}' has no 'm' character and was not loaded",
+                        font.full_name()
+                    );
+                    continue;
+                }
+            }
 
             // We've seen a number of panics in production caused by calling font.properties()
             // which unwraps a downcast to CFNumber. This is an attempt to avoid the panic,
@@ -403,10 +433,7 @@ impl AppleTextSystemState {
     }
 
     fn is_emoji(&self, font_id: FontId) -> bool {
-        if crate::fast::color_bitmap_fonts::ColorBitmapFonts::contains(
-            &self.color_bitmap_fonts,
-            font_id,
-        ) {
+        if crate::fast::color_bitmap_fonts::has(&self.color_bitmap_fonts, font_id) {
             return true;
         }
         self.postscript_names_by_font_id

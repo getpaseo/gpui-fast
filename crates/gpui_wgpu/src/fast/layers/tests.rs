@@ -13,8 +13,8 @@ use gpui::{
     AtlasKey, AtlasTile, Bounds, ClipMask, Corners, DevicePixels, Edges, FontId, GlyphId, Hsla,
     ImageId, LayerFrame, LayerKey, MonochromeSprite, Path, PlatformAtlas, PolychromeSprite, Quad,
     RenderGlyphParams, RenderImageParams, Rgba, ScaledPixels, Scene, SceneLayers, Shadow, Size,
-    SubpixelSprite, TileCoord, TransformationMatrix, Underline, layer_tile_id,
-    layer_tile_texture_id, linear_color_stop, linear_gradient, point, px, rgba, size,
+    SubpixelSprite, TileCoord, Underline, layer_tile_id, layer_tile_texture_id, linear_color_stop,
+    linear_gradient, point, px, rgba, size,
 };
 
 use crate::WgpuAtlas;
@@ -1210,8 +1210,11 @@ pub(super) fn read_back(
 }
 
 mod transforms {
-    use super::*;
-    use gpui::{Corners, Radians, TransformationMatrix};
+    use super::{Harness, device_size, glyph_tile, image_tile, no_mask, pixel, quad, sp};
+    use gpui::{
+        Bounds, ClipMask, Corners, Hsla, MonochromeSprite, PolychromeSprite, Radians, ScaledPixels,
+        Scene, Shadow, TransformationMatrix, point, rgba, size,
+    };
 
     const SIZE: usize = 200;
 
@@ -1521,7 +1524,12 @@ mod transforms {
 }
 
 mod groups {
-    use super::*;
+    use super::{Harness, TILE, coord, device_size, layer_frame, pixel, quad, sp};
+    use gpui::{
+        AtlasTile, Bounds, ClipMask, Corners, DevicePixels, Hsla, LayerKey, Path, PolychromeSprite,
+        ScaledPixels, Scene, TransformationMatrix, layer_tile_id, layer_tile_texture_id, point, px,
+        rgba, size,
+    };
 
     const SIZE: usize = 200;
 
@@ -1745,7 +1753,10 @@ mod groups {
             eprintln!("skipped: no wgpu adapter");
             return;
         };
-        use gpui::BlendMode::*;
+        use gpui::BlendMode::{
+            Darken, Difference, Exclusion, HardLight, Lighten, Luminosity, Multiply, Normal,
+            PlusLighter, Screen,
+        };
         let mut check = |mode, expected: [u8; 3]| {
             let actual = blended_over_grey(&mut harness, mode);
             assert!(

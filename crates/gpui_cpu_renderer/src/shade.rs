@@ -7,7 +7,7 @@
 //! renderers' screenshots differ by at most 3/255 per channel.
 //!
 //! This is a third copy of the shader maths, after `shaders.metal` and
-//! `gpui_wgpu/src/shaders.wgsl`: when either changes (a new background kind,
+//! `gpui_wgpu/src/fast/shaders.wgsl`: when either changes (a new background kind,
 //! a different shadow falloff), change this to match. The `cpu_vs_gpu` test in
 //! `tests/` measures each element of a scene against the GPU renderer and fails
 //! on a machine with a GPU when one has drifted.

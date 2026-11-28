@@ -30,6 +30,15 @@ pub(crate) fn visible(occlusion_visible: bool) -> bool {
     reports_active() || occlusion_visible
 }
 
+/// Whether `window` counts as visible: [`visible`] applied to its occlusion state.
+pub(crate) fn window_visible(window: &objc2_app_kit::NSWindow) -> bool {
+    visible(
+        window
+            .occlusionState()
+            .contains(objc2_app_kit::NSWindowOcclusionState::Visible),
+    )
+}
+
 /// Whether the app runs in the background under a test driver: its windows
 /// open behind the user's and it never activates.
 pub(crate) fn in_background() -> bool {

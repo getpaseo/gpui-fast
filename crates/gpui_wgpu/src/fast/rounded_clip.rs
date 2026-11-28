@@ -392,10 +392,10 @@ mod tests {
     #[test]
     fn rounded_clip_storage_and_texture_shaders_validate() {
         for transport in [
-            include_str!("../shaders_storage.wgsl"),
-            include_str!("../shaders_webgl.wgsl"),
+            include_str!("shaders_storage.wgsl"),
+            include_str!("shaders_webgl.wgsl"),
         ] {
-            let source = format!("{}\n{transport}", include_str!("../shaders.wgsl"));
+            let source = format!("{}\n{transport}", include_str!("shaders.wgsl"));
             let extended = shader(&source);
             validate(&extended, naga::valid::Capabilities::empty());
             assert_eq!(
@@ -409,8 +409,8 @@ mod tests {
     fn rounded_clip_dual_source_shader_validates() {
         let source = format!(
             "enable dual_source_blending;\n{}\n{}\n{}",
-            include_str!("../shaders.wgsl"),
-            include_str!("../shaders_storage.wgsl"),
+            include_str!("shaders.wgsl"),
+            include_str!("shaders_storage.wgsl"),
             include_str!("../shaders_subpixel.wgsl")
         );
         validate(

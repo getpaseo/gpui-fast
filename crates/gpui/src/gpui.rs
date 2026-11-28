@@ -33,10 +33,10 @@ mod assets;
 #[path = "fast/bounds_tree.rs"]
 mod bounds_tree;
 mod color;
+#[path = "fast/element.rs"]
 mod element;
 mod elements;
 mod executor;
-mod external_texture;
 mod fast;
 mod geometry;
 mod gestures;
@@ -49,6 +49,7 @@ mod keymap;
 mod path_builder;
 mod platform;
 mod platform_scheduler;
+#[path = "fast/scene_types.rs"]
 mod scene;
 mod shared_uri;
 mod spring;
@@ -123,14 +124,20 @@ pub use asset_cache::*;
 pub use assets::*;
 pub use color::*;
 pub use element::*;
+pub use fast::clip_mask::ClipMask;
+pub use fast::erased_view::ErasedView;
 pub use elements::*;
 pub use executor::*;
-pub use external_texture::*;
+pub use fast::external_texture::{
+    DmaBufCapabilities, DmaBufDescriptor, DmaBufPlane, ExternalTexture, ExternalTextureId,
+};
 pub use fast::composition::{
     ComposedScene, ComposedSceneLayer, CompositionSurfaceId, CompositionSurfaceKind,
     PlatformCompositionSurface, PlatformCompositionSurfaceContent, PlatformSurfaceAttachment,
     WindowComposition, WindowCompositionSurface,
 };
+pub use geometry::*;
+pub use gestures::*;
 pub use fast::dynamic_textures::{
     DynamicTexture, DynamicTextureId, DynamicTexturePlatform, set_dynamic_texture_platform,
 };
@@ -138,16 +145,6 @@ pub use fast::layers::scene::{
     LAYER_TILE_TEXTURE_BASE, LayerContent, LayerFrame, LayerKey, SceneLayers, TileCoord,
     decode_layer_tile, layer_tile_id, layer_tile_texture_id,
 };
-#[cfg(any(test, feature = "test-support"))]
-pub use fast::stats::LayoutStats;
-#[cfg(any(test, feature = "test-support"))]
-pub use fast::cpu_render_support::FillParts;
-#[cfg(any(test, feature = "test-support"))]
-pub use fast::test_rendering::TestRendering;
-#[cfg(any(test, feature = "test-support"))]
-pub use fast::ui_test::UiNode;
-pub use geometry::*;
-pub use gestures::*;
 pub use global::*;
 pub use gpui_macros::{
     AppContext, IntoElement, Render, VisualContext, bench, property_test, register_action, test,
@@ -158,6 +155,11 @@ pub use input::*;
 pub use inspector::*;
 pub use interactive::*;
 pub use keymap::*;
+#[cfg(any(test, feature = "test-support"))]
+pub use fast::{
+    cpu_render_support::FillParts, stats::LayoutStats, test_rendering::TestRendering,
+    ui_test::UiNode,
+};
 pub use path_builder::*;
 pub use platform::*;
 pub use profiler::*;

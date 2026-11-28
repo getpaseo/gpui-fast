@@ -1741,12 +1741,7 @@ impl Element for List {
         window.with_clip_mask(Some(ClipMask::new(bounds)), |window| {
             crate::fast::layers::lists::begin_paint_list(window, cx, &self.state);
             for item in &mut prepaint.layout.item_layouts {
-                crate::fast::layers::lists::paint_row(
-                    window,
-                    cx,
-                    Some(item.index),
-                    |window, cx| item.element.paint(window, cx),
-                );
+                crate::fast::layers::lists::paint_item(window, cx, item.index, &mut item.element);
             }
             crate::fast::layers::lists::end_paint_list(window, cx, &self.state);
         });

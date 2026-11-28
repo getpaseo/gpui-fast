@@ -30,6 +30,7 @@ mod support;
 mod tab_stops;
 mod text;
 mod text_shaping;
+mod rounded_overflow_mask;
 mod tracked_entities;
 mod transform;
 mod truncation;

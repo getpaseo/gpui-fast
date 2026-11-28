@@ -70,6 +70,14 @@ impl AppFallbacks {
     }
 }
 
+/// Whether a font with no 'm' glyph is skipped when its family loads. Upstream
+/// skips it to protect Zed's editor, which measures with 'm'; here such fonts
+/// (the system's Arial Hebrew, Geeza Pro and Apple Color Emoji among them)
+/// still load, so the guard in `load_family` never fires.
+pub(crate) fn skips(_lacks_m: bool) -> bool {
+    false
+}
+
 /// Forgets the fonts chosen for requests with fallbacks after the
 /// application adds fonts, whose cascades may name a font only now added.
 /// They are loaded again with new font IDs on their next request; the old
