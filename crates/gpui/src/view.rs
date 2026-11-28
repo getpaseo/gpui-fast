@@ -315,12 +315,31 @@ impl<V: View> ViewElement<V> {
 /// Every element type gets its own copy of the framework's layout, prepaint and paint code, and
 /// `ViewElement<V>` is a distinct type for each `V`: about 11 KB of machine code per component in an
 /// optimized build, which a component library pays a hundred times over. `#[derive(IntoElement)]`
-/// builds a `ViewElement<ErasedView>` instead, so stateless components share one copy. The price is
-/// one small allocation for each component placed in the tree.
+/// builds a `ViewElement<ErasedView>` instead, so stateless components share one copy.
+///
+/// The view itself waits in the element arena, where the element that holds it is about to be put
+/// as well, so forgetting its type costs no heap allocation. Like an [`AnyElement`], it is then good
+/// for the frame it was made in and no longer.
 #[doc(hidden)]
 pub struct ErasedView {
     entity_id: Option<EntityId>,
-    render: Box<dyn FnOnce(&mut Window, &mut App) -> AnyElement>,
+    view: crate::ArenaBox<dyn RenderErased>,
+}
+
+/// Renders the view it holds, once.
+trait RenderErased {
+    fn render(&mut self, window: &mut Window, cx: &mut App) -> AnyElement;
+}
+
+struct Held<V>(Option<V>);
+
+impl<V: View> RenderErased for Held<V> {
+    fn render(&mut self, window: &mut Window, cx: &mut App) -> AnyElement {
+        match self.0.take() {
+            Some(view) => render_view(view, window, cx),
+            None => Empty.into_any_element(),
+        }
+    }
 }
 
 impl View for ErasedView {
@@ -329,8 +348,8 @@ impl View for ErasedView {
     }
 
     #[inline]
-    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        (self.render)(window, cx)
+    fn render(mut self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        self.view.render(window, cx)
     }
 }
 
@@ -341,12 +360,32 @@ impl ViewElement<ErasedView> {
     /// and its render still passes through the hot-reload boundary of its own type.
     #[track_caller]
     pub fn erased<V: View>(view: V) -> Self {
-        let erased = ErasedView {
-            entity_id: view.entity_id(),
-            render: Box::new(move |window, cx| render_view(view, window, cx)),
+        unsafe fn drop_held<V>(ptr: *mut u8) {
+            unsafe { std::ptr::drop_in_place(ptr.cast::<Held<V>>()) };
+        }
+
+        let entity_id = view.entity_id();
+        // What is compiled for each `V` is this write and `Held<V>`'s two functions; the arena's
+        // own work is one shared call.
+        let (ptr, valid) = alloc_in_element_arena(std::alloc::Layout::new::<Held<V>>(), drop_held::<V>);
+        let held = ptr.cast::<Held<V>>();
+        // SAFETY: `ptr` was allocated for a `Held<V>` just now and nothing has run since; it is
+        // written here, and `drop_held::<V>` is how the arena drops it.
+        let view = unsafe {
+            held.write(Held(Some(view)));
+            crate::ArenaBox::from_raw(held as *mut dyn RenderErased, valid)
         };
-        Self::with_type_name(erased, type_name::<V>())
+        Self::with_type_name(ErasedView { entity_id, view }, type_name::<V>())
     }
+}
+
+#[inline(never)]
+fn alloc_in_element_arena(
+    layout: std::alloc::Layout,
+    drop: unsafe fn(*mut u8),
+) -> (*mut u8, std::rc::Rc<std::cell::Cell<bool>>) {
+    // SAFETY: the one caller, `ViewElement::erased`, writes the value as soon as this returns
+    crate::window::with_element_arena(|arena| unsafe { arena.alloc_layout(layout, drop) })
 }
 
 impl<V: View> IntoElement for ViewElement<V> {

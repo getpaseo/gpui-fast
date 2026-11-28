@@ -199,6 +199,31 @@ impl Arena {
     }
 
     #[inline(never)]
+    /// [`Arena::alloc`] with the allocating compiled once for every type: `alloc` is inlined into
+    /// its caller, which is right for the few element types but is a copy of the bump, the chunk
+    /// growth and the bookkeeping for each of a caller's types. Here the caller names the layout and
+    /// how to drop the value, and gets the place to write it.
+    ///
+    /// # Safety
+    ///
+    /// The caller writes a value of the type `drop` drops, with `layout`, to the returned pointer
+    /// before anything can clear the arena (so: at once, without running other code).
+    #[inline(never)]
+    pub(crate) unsafe fn alloc_layout(
+        &mut self,
+        layout: alloc::Layout,
+        drop: unsafe fn(*mut u8),
+    ) -> (*mut u8, Rc<Cell<bool>>) {
+        let current_chunk = &mut self.chunks[self.current_chunk_index];
+        let ptr = if let Some(ptr) = current_chunk.allocate(layout) {
+            ptr.as_ptr()
+        } else {
+            self.allocate_next_chunk(layout)
+        };
+        self.elements.push(ArenaElement { value: ptr, drop });
+        (ptr, self.valid.clone())
+    }
+
     fn allocate_next_chunk(&mut self, layout: alloc::Layout) -> *mut u8 {
         self.current_chunk_index += 1;
         if self.current_chunk_index >= self.chunks.len() {
@@ -228,6 +253,15 @@ pub struct ArenaBox<T: ?Sized> {
 }
 
 impl<T: ?Sized> ArenaBox<T> {
+    /// The box for a value written where [`Arena::alloc_layout`] said to.
+    ///
+    /// # Safety
+    ///
+    /// `ptr` and `valid` come from one `alloc_layout` call, and `ptr` holds the initialized value.
+    pub(crate) unsafe fn from_raw(ptr: *mut T, valid: Rc<Cell<bool>>) -> Self {
+        ArenaBox { ptr, valid }
+    }
+
     #[inline(always)]
     pub fn map<U: ?Sized>(mut self, f: impl FnOnce(&mut T) -> &mut U) -> ArenaBox<U> {
         ArenaBox {
