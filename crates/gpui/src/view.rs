@@ -310,6 +310,45 @@ impl<V: View> ViewElement<V> {
     }
 }
 
+/// A view with its type forgotten: its identity and how to render it.
+///
+/// Every element type gets its own copy of the framework's layout, prepaint and paint code, and
+/// `ViewElement<V>` is a distinct type for each `V`: about 11 KB of machine code per component in an
+/// optimized build, which a component library pays a hundred times over. `#[derive(IntoElement)]`
+/// builds a `ViewElement<ErasedView>` instead, so stateless components share one copy. The price is
+/// one small allocation for each component placed in the tree.
+#[doc(hidden)]
+pub struct ErasedView {
+    entity_id: Option<EntityId>,
+    render: Box<dyn FnOnce(&mut Window, &mut App) -> AnyElement>,
+}
+
+impl View for ErasedView {
+    fn entity_id(&self) -> Option<EntityId> {
+        self.entity_id
+    }
+
+    #[inline]
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        (self.render)(window, cx)
+    }
+}
+
+impl ViewElement<ErasedView> {
+    /// Wrap a [`View`] as an element whose type doesn't name the view's.
+    ///
+    /// The view keeps its identity, its source location and (with the profiler) its type name,
+    /// and its render still passes through the hot-reload boundary of its own type.
+    #[track_caller]
+    pub fn erased<V: View>(view: V) -> Self {
+        let erased = ErasedView {
+            entity_id: view.entity_id(),
+            render: Box::new(move |window, cx| render_view(view, window, cx)),
+        };
+        Self::with_type_name(erased, type_name::<V>())
+    }
+}
+
 impl<V: View> IntoElement for ViewElement<V> {
     type Element = Self;
 
