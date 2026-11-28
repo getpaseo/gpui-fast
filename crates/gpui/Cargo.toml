@@ -34,6 +34,26 @@ bench-support = ["profiler", "dep:criterion", "dep:bench_metrics"]
 # Preserve the published feature name while consumers migrate to `bench-support`.
 bench = ["bench-support"]
 inspector = ["gpui_macros/inspector"]
+# Image formats beyond PNG, JPEG and WebP, which are always read. Each decoder is code in every binary
+# (EXR's alone is about 140 KB), so an app turns on the ones it shows. Without its feature a format
+# fails to decode with an error; nothing else changes. Note for macOS: images copied to the clipboard
+# often arrive as TIFF, so an app that pastes images wants `image-tiff`.
+image-bmp = ["image/bmp"]
+image-dds = ["image/dds"]
+image-exr = ["image/exr"]
+image-farbfeld = ["image/ff"]
+image-gif = ["image/gif"]
+image-hdr = ["image/hdr"]
+image-ico = ["image/ico"]
+image-pnm = ["image/pnm"]
+image-qoi = ["image/qoi"]
+image-tga = ["image/tga"]
+image-tiff = ["image/tiff"]
+# Every format this fork read before the formats became features.
+image-all-formats = [
+    "image-bmp", "image-dds", "image-exr", "image-farbfeld", "image-gif", "image-hdr",
+    "image-ico", "image-pnm", "image-qoi", "image-tga", "image-tiff",
+]
 # Tracks every entity handle so tests can assert nothing leaked. Also enabled
 # by setting `GPUI_LEAK_DETECTION` when building; see `build.rs`.
 leak-detection = []

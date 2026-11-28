@@ -138,20 +138,11 @@ http = "1.1"
 http-body = "1.0"
 icu_segmenter = { version = "2.3.0", default-features = false, features = ["compiled_data"] }
 image = { version = "0.25.1", default-features = false, features = [
-    "bmp",
-    "dds",
-    "exr",
-    "ff",
-    "gif",
-    "hdr",
-    "ico",
+    # Always read. Every other format is a feature of the gpui crate (`image-gif`, `image-tiff`, …,
+    # or `image-all-formats`), so an app's binary carries only the decoders it asked for.
     "jpeg",
     "png",
-    "pnm",
-    "qoi",
     "rayon",
-    "tga",
-    "tiff",
     "webp",
 ] }
 indexmap = { version = "2.7.0", features = ["serde"] }

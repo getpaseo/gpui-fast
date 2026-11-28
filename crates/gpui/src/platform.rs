@@ -53,7 +53,9 @@ use collections::FxHashMap;
 use futures::channel::oneshot;
 #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
 use image::RgbaImage;
-use image::codecs::{gif::GifDecoder, webp::WebPDecoder};
+#[cfg(feature = "image-gif")]
+use image::codecs::gif::GifDecoder;
+use image::codecs::webp::WebPDecoder;
 use image::{DynamicImage, Frame, Rgba};
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 use scheduler::Instant;
@@ -3476,9 +3478,15 @@ fn decode_animated_frames<'a>(
     Ok(frames)
 }
 
+#[cfg(feature = "image-gif")]
 pub(crate) fn decode_gif_image(bytes: &[u8]) -> Result<SmallVec<[Frame; 1]>> {
     let decoder = GifDecoder::new(Cursor::new(bytes))?;
     decode_animated_frames(decoder, "GIF")
+}
+
+#[cfg(not(feature = "image-gif"))]
+pub(crate) fn decode_gif_image(_: &[u8]) -> Result<SmallVec<[Frame; 1]>> {
+    anyhow::bail!("this build of GPUI doesn't read GIF: enable its `image-gif` feature")
 }
 
 pub(crate) fn decode_webp_image(bytes: &[u8]) -> Result<SmallVec<[Frame; 1]>> {
