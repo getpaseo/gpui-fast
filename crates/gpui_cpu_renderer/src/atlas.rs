@@ -68,6 +68,10 @@ impl Texture {
         let (x0, y0) = (x.floor(), y.floor());
         let (fx, fy) = (x - x0, y - y0);
         let (x0, y0) = (x0 as i32, y0 as i32);
+        // On a texel's centre the weights of the others are zero: the blend is that texel exactly
+        if fx == 0. && fy == 0. {
+            return self.texel(x0, y0);
+        }
         let a = self.texel(x0, y0);
         let b = self.texel(x0 + 1, y0);
         let c = self.texel(x0, y0 + 1);
