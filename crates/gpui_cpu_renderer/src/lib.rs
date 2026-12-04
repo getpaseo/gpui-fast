@@ -384,9 +384,30 @@ impl Drawing<'_> {
             transform,
             mask,
             None,
+            None,
             |_| (),
             |_, position| shade(position),
         );
+    }
+
+    /// The pixels of `x0..x1` by `y0..y1` that the rounded clips can let any of
+    /// a colour through: past a clip's rectangle by half a pixel its coverage
+    /// is nothing, and a colour of no alpha leaves the pixel as it was.
+    fn inside_clips(&self, (mut x0, mut x1): (i32, i32), (mut y0, mut y1): (i32, i32)) -> ((i32, i32), (i32, i32)) {
+        // A pixel to spare past where the coverage reaches zero
+        const REACH: f32 = 0.5 + 1.;
+        if !self.spans {
+            return ((x0, x1), (y0, y1));
+        }
+        for clip in &self.clips {
+            let (cx0, cx1) = self.canvas.x_span(clip.min.x - REACH, clip.max.x + REACH);
+            let (cy0, cy1) = self.canvas.y_span(clip.min.y - REACH, clip.max.y + REACH);
+            x0 = x0.max(cx0);
+            x1 = x1.min(cx1).max(x0);
+            y0 = y0.max(cy0);
+            y1 = y1.min(cy1).max(y0);
+        }
+        ((x0, x1), (y0, y1))
     }
 
     /// [`Self::raster`] for a shader that has work to do once for each row of
@@ -407,6 +428,7 @@ impl Drawing<'_> {
         transform: TransformIndex,
         mask: &ClipMask<ScaledPixels>,
         opaque: Option<Rgba>,
+        interior: Option<crate::fast::interior::Interior>,
         prepare: impl Fn(f32) -> Row + Sync,
         shade: impl Fn(&Row, V2) -> Rgba + Sync,
     ) {
@@ -419,6 +441,17 @@ impl Drawing<'_> {
         let (device_low, device_high) = placement.device_box(low, high);
         let (x0, x1) = self.canvas.x_span(device_low.x, device_high.x);
         let (y0, y1) = self.canvas.y_span(device_low.y, device_high.y);
+        let ((x0, x1), (y0, y1)) = self.inside_clips((x0, x1), (y0, y1));
+        // Unmoved, the content mask is in device space: no pixel past its rectangle is drawn
+        let ((x0, x1), (y0, y1)) = if placement.identity && self.spans {
+            let (o, s) = (shade::origin(&mask.bounds), shade::size(&mask.bounds));
+            let (mx0, mx1) = self.canvas.x_span(o.x - 1., o.x + s.x + 1.);
+            let (my0, my1) = self.canvas.y_span(o.y - 1., o.y + s.y + 1.);
+            let (x0, y0) = (x0.max(mx0), y0.max(my0));
+            ((x0, x1.min(mx1).max(x0)), (y0, y1.min(my1).max(y0)))
+        } else {
+            ((x0, x1), (y0, y1))
+        };
         let filter = scene.transforms.filter(transform);
         let filtered = !filter.is_identity();
         let clips = &self.clips;
@@ -431,6 +464,23 @@ impl Drawing<'_> {
                 blend_pixel(&mut bytes, color);
                 bytes
             });
+        // Where the shader is known to give the interior's colour, it is not run
+        let interior = interior.filter(|_| self.spans && placement.identity && !filtered);
+        let interior_bytes = interior.as_ref().filter(|i| i.color[3] >= 1.).map(|i| {
+            let mut bytes = [0; 4];
+            blend_pixel(&mut bytes, i.color);
+            bytes
+        });
+        // A translucent interior's colour over each byte a pixel can hold, by `blend_pixel` itself
+        let interior_blend = interior.as_ref().filter(|_| interior_bytes.is_none()).map(|i| {
+            let mut table = [[0u8; 4]; 256];
+            for (below, out) in table.iter_mut().enumerate() {
+                let mut pixel = [below as u8; 4];
+                blend_pixel(&mut pixel, i.color);
+                *out = pixel;
+            }
+            table
+        });
         let x_inside = |x: i32| {
             let centre = x as f32 + 0.5;
             !(centre < low.x || centre >= high.x) && shade::mask_contains_x(centre, mask)
@@ -458,7 +508,42 @@ impl Drawing<'_> {
                 }
             }
             let mut prepared = None;
-            for (pixel, x) in row.chunks_exact_mut(4).zip(x0..x1) {
+            let skip = interior.as_ref().and_then(|interior| {
+                let (start, end) = interior.pixels(y)?;
+                let (start, end) = (start.max(x0), end.min(x1));
+                if start >= end || !y_inside(y) || !x_inside(start) || !x_inside(end - 1) {
+                    return None;
+                }
+                let pixels = &mut row[(start - x0) as usize * 4..(end - x0) as usize * 4];
+                match (interior_bytes, &interior_blend) {
+                    (Some(bytes), _) => crate::fast::spans::fill(pixels, start, (start, end), bytes),
+                    (None, Some(table)) => {
+                        // What it is drawn over is mostly one colour for long runs: blend each colour once
+                        let mut last: Option<([u8; 4], [u8; 4])> = None;
+                        for pixel in pixels.chunks_exact_mut(4) {
+                            let below = [pixel[0], pixel[1], pixel[2], pixel[3]];
+                            let blended = match last {
+                                Some((seen, blended)) if seen == below => blended,
+                                _ => {
+                                    let blended = [0, 1, 2, 3].map(|c| table[below[c] as usize][c]);
+                                    last = Some((below, blended));
+                                    blended
+                                }
+                            };
+                            pixel.copy_from_slice(&blended);
+                        }
+                    }
+                    (None, None) => {}
+                }
+                Some((start, end))
+            });
+            let (row_start, row_end) = skip.unwrap_or((x1, x1));
+            let left = (row_start - x0) as usize * 4;
+            let right = (row_end - x0) as usize * 4;
+            let (before, rest) = row.split_at_mut(left);
+            let after = &mut rest[right - left..];
+            let pixels = before.chunks_exact_mut(4).zip(x0..row_start).chain(after.chunks_exact_mut(4).zip(row_end..x1));
+            for (pixel, x) in pixels {
                 let device = v2(x as f32 + 0.5, y as f32 + 0.5);
                 let Some(local) = placement.local(device) else {
                     continue;
@@ -493,6 +578,7 @@ impl Drawing<'_> {
             quad.transform_index(),
             &quad.content_mask,
             shade::one_opaque_colour(quad, &fill),
+            crate::fast::interior::Interior::of_quad(quad, &fill, &self.clips),
             |_| (),
             |_, position| shade::quad_color(quad, &fill, border, position),
         );
@@ -511,6 +597,7 @@ impl Drawing<'_> {
             margin,
             TransformIndex(shadow.transform_index),
             &shadow.content_mask,
+            None,
             None,
             |y| shade::ShadowRow::new(shadow, y),
             |row, position| {

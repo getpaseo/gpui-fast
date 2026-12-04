@@ -831,16 +831,27 @@ fn rounded_clip(
     radius: f32,
     child: impl FnOnce(&mut Scene),
 ) -> Scene {
+    uneven_rounded_clip(bounds, Corners::all(sp(radius)), [radius; 4], child)
+}
+
+/// A rounded clip whose corners each have their own radii: `across` and, top
+/// left first and clockwise, `down`.
+fn uneven_rounded_clip(
+    bounds: Bounds<ScaledPixels>,
+    across: Corners<ScaledPixels>,
+    down: [f32; 4],
+    child: impl FnOnce(&mut Scene),
+) -> Scene {
     let mut content = Scene::default();
     child(&mut content);
     content.layers.frames.push(gpui::LayerFrame {
         key: gpui::LayerKey(u32::MAX),
         generation: 0,
         background: gpui::Rgba {
-            r: radius,
-            g: radius,
-            b: radius,
-            a: radius,
+            r: down[0],
+            g: down[1],
+            b: down[2],
+            a: down[3],
         },
         tile_size: 0,
         content: Scene::default().into(),
@@ -864,7 +875,7 @@ fn rounded_clip(
         opacity: 1.,
         bounds,
         content_mask: ClipMask::new(bounds),
-        corner_radii: Corners::all(sp(radius)),
+        corner_radii: across,
         tile: AtlasTile {
             texture_id: gpui::AtlasTextureId {
                 index: 0xF100_0000,
@@ -1155,6 +1166,66 @@ fn the_rounded_clip_is_the_same_with_and_without_spans() {
         images.push(render_scene(&mut frame, scene, 100, 100).0.into_raw());
     }
     assert!(images[0] == images[1]);
+}
+
+/// Quads with their own radius at each corner, their own border on each side
+/// and translucent fills, inside a clip with uneven corners, at fractional
+/// bounds: drawing the insides without the shader changes no pixel.
+#[test]
+fn the_insides_of_quads_in_a_rounded_clip_are_the_same_with_and_without_spans() {
+    for seed in 1..=12u64 {
+        let mut images = Vec::new();
+        for spans in [false, true] {
+            let mut state = seed * 0x9e37_79b9 | 1;
+            let mut next = move || {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state >> 40) as f32 / (1u64 << 24) as f32
+            };
+            let mut frame = Frame::new();
+            frame.renderer.spans = spans;
+            let corners = |next: &mut dyn FnMut() -> f32, most: f32| Corners {
+                top_left: sp(next() * most),
+                top_right: sp(next() * most),
+                bottom_right: sp(next() * most),
+                bottom_left: sp(next() * most),
+            };
+            let across = corners(&mut next, 30.);
+            let down = [next() * 30., next() * 30., next() * 30., next() * 30.];
+            let clip = rect(3. + next() * 10., 3. + next() * 10., 60. + next() * 50., 60. + next() * 50.);
+            let mut quads = Vec::new();
+            for index in 0..24 {
+                let bounds = rect(next() * 100. - 10., next() * 100. - 10., next() * 70., next() * 70.);
+                let hex = (next() * 16_777_215.) as u32;
+                let mut primitive = quad(bounds, hex);
+                primitive.corner_radii = corners(&mut next, 25.);
+                if index % 2 == 0 {
+                    primitive.border_widths = Edges {
+                        top: sp(next() * 4.),
+                        right: sp(next() * 4.),
+                        bottom: sp((next() * 4.).floor()),
+                        left: sp(0.),
+                    };
+                    primitive.border_color = color(0x00ff00);
+                }
+                if index % 3 == 0 {
+                    primitive.background = solid_background(Hsla { a: next(), ..color(hex) });
+                }
+                quads.push(primitive);
+            }
+            let scene = uneven_rounded_clip(clip, across, down, |scene| {
+                for primitive in quads {
+                    scene.insert_primitive(primitive);
+                }
+            });
+            images.push(render_scene(&mut frame, scene, 120, 120).0.into_raw());
+        }
+        assert!(
+            images[0] == images[1],
+            "seed {seed}: the insides drew something else than the shader"
+        );
+    }
 }
 
 #[test]

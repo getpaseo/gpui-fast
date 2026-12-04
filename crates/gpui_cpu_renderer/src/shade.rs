@@ -279,6 +279,11 @@ impl Fill {
     }
 
     /// The colour of every pixel, when the fill is one opaque colour.
+    /// The colour of a solid fill, whatever its alpha.
+    pub fn solid(&self) -> Option<Rgba> {
+        (self.parts.tag == 0).then_some(self.solid)
+    }
+
     pub fn opaque_solid(&self) -> Option<Rgba> {
         (self.parts.tag == 0 && self.solid[3] >= 1.).then_some(self.solid)
     }
