@@ -172,6 +172,9 @@ pub struct MetalRenderer {
     /// rendering headlessly without reading pixels back.
     #[cfg(any(test, feature = "bench-support", feature = "test-support"))]
     headless_render_target: Option<Retained<ProtocolObject<dyn MTLTexture>>>,
+    offscreen_target: Option<Retained<ProtocolObject<dyn MTLTexture>>>,
+    /// The shared buffer under `offscreen_target` and its row length, where the GPU can draw into one
+    offscreen_buffer: Option<(Retained<ProtocolObject<dyn MTLBuffer>>, usize)>,
     /// The textures of this frame's effect groups, by group id.
     pub(crate) effect_group_textures: HashMap<(u32, u8), Retained<ProtocolObject<dyn MTLTexture>>>,
     /// Group textures of earlier frames, kept to be drawn into again.
@@ -520,6 +523,8 @@ impl MetalRenderer {
             fast_path_textures: Default::default(),
             #[cfg(any(test, feature = "bench-support", feature = "test-support"))]
             headless_render_target: None,
+            offscreen_target: None,
+            offscreen_buffer: None,
             effect_group_textures: HashMap::new(),
             effect_texture_pool: Vec::new(),
             effect_stats: gpui::EffectStats::default(),
@@ -958,26 +963,53 @@ impl MetalRenderer {
             anyhow::bail!("Invalid size for render_offscreen: {:?}", size);
         }
 
-        let texture_descriptor = MTLTextureDescriptor::new();
-        // SAFETY: The dimensions are positive and this descriptor creates a 2D texture.
-        unsafe {
-            texture_descriptor.setWidth(size.width.0 as usize);
-            texture_descriptor.setHeight(size.height.0 as usize);
-        }
-        texture_descriptor.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
-        texture_descriptor.setUsage(MTLTextureUsage::RenderTarget | MTLTextureUsage::ShaderRead);
         // Like the atlas, only Apple GPUs can create shared textures on macOS;
         // Intel Macs cannot, even with unified memory. iOS has no managed storage.
         let uses_shared_storage = cfg!(target_os = "ios") || self.is_apple_gpu;
-        texture_descriptor.setStorageMode(if uses_shared_storage {
-            MTLStorageMode::Shared
-        } else {
-            MTLStorageMode::Managed
+        // One target kept for every render of the same size: a new texture each time was most of a test's readback
+        // (its memory faulted in and cleared again on every screenshot)
+        let needs_new_target = self.offscreen_target.as_ref().is_none_or(|texture| {
+            texture.width() != size.width.0 as usize || texture.height() != size.height.0 as usize
         });
-        let target_texture = self
-            .device
-            .newTextureWithDescriptor(&texture_descriptor)
-            .context("allocating offscreen render target")?;
+        if needs_new_target {
+            let texture_descriptor = MTLTextureDescriptor::new();
+            // SAFETY: The dimensions are positive and this descriptor creates a 2D texture.
+            unsafe {
+                texture_descriptor.setWidth(size.width.0 as usize);
+                texture_descriptor.setHeight(size.height.0 as usize);
+            }
+            texture_descriptor.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
+            texture_descriptor.setUsage(MTLTextureUsage::RenderTarget | MTLTextureUsage::ShaderRead);
+            texture_descriptor.setStorageMode(if uses_shared_storage {
+                MTLStorageMode::Shared
+            } else {
+                MTLStorageMode::Managed
+            });
+            // Read back by the CPU every time: drawn into a plain buffer, rows as the image has them, the read is a
+            // copy; from a texture's own (tiled, compressed) layout it was a conversion of every pixel
+            self.offscreen_buffer = None;
+            if uses_shared_storage {
+                let align = self.device.minimumLinearTextureAlignmentForPixelFormat(MTLPixelFormat::BGRA8Unorm).max(1);
+                let bytes_per_row = (size.width.0 as usize * 4).div_ceil(align) * align;
+                if let Some(buffer) = self
+                    .device
+                    .newBufferWithLength_options(bytes_per_row * size.height.0 as usize, MTLResourceOptions::StorageModeShared)
+                    && let Some(texture) =
+                        unsafe { buffer.newTextureWithDescriptor_offset_bytesPerRow(&texture_descriptor, 0, bytes_per_row) }
+                {
+                    self.offscreen_target = Some(texture);
+                    self.offscreen_buffer = Some((buffer, bytes_per_row));
+                }
+            }
+            if self.offscreen_buffer.is_none() {
+                self.offscreen_target = Some(
+                    self.device
+                        .newTextureWithDescriptor(&texture_descriptor)
+                        .context("allocating offscreen render target")?,
+                );
+            }
+        }
+        let target_texture = self.offscreen_target.clone().context("retrieving offscreen render target")?;
 
         let command_buffer = self.render_frame(scene, &target_texture, size)?;
 
@@ -995,7 +1027,31 @@ impl MetalRenderer {
         command_buffer.commit();
         command_buffer.waitUntilCompleted();
 
-        read_texture_to_image(&target_texture)
+        match &self.offscreen_buffer {
+            Some((buffer, bytes_per_row)) => {
+                let (width, height) = (size.width.0 as usize, size.height.0 as usize);
+                let stride = bytes_per_row / 4;
+                // SAFETY: the buffer, page aligned, holds `height` rows of `bytes_per_row` bytes (a multiple of 4) and
+                // the GPU is done with it
+                let all = unsafe { std::slice::from_raw_parts(buffer.contents().as_ptr() as *const u32, stride * height) };
+                let mut pixels = Vec::<u8>::with_capacity(width * height * 4);
+                assert!(pixels.as_ptr().cast::<u32>().is_aligned(), "the allocator aligns to more than a word");
+                // SAFETY: aligned (checked above) and within the capacity
+                let out = unsafe {
+                    std::slice::from_raw_parts_mut(pixels.as_mut_ptr().cast::<std::mem::MaybeUninit<u32>>(), width * height)
+                };
+                // Copied and swapped in one pass, a pixel a word, which vectorizes
+                for (to, from) in out.chunks_exact_mut(width).zip(all.chunks_exact(stride)) {
+                    for (t, &p) in to.iter_mut().zip(&from[..width]) {
+                        t.write((p & 0xff00_ff00) | ((p >> 16) & 0xff) | ((p & 0xff) << 16));
+                    }
+                }
+                // SAFETY: every pixel was written above
+                unsafe { pixels.set_len(width * height * 4) };
+                RgbaImage::from_raw(width as u32, height as u32, pixels).context("creating RGBA image from pixel data")
+            }
+            None => read_texture_to_image(&target_texture),
+        }
     }
 
     /// Renders a scene to a reused offscreen texture without reading pixels
@@ -1864,12 +1920,17 @@ fn read_texture_to_image(texture: &ProtocolObject<dyn MTLTexture>) -> Result<Rgb
         );
     }
 
-    // Convert BGRA to RGBA (swap B and R channels)
-    for chunk in pixels.chunks_exact_mut(4) {
-        chunk.swap(0, 2);
-    }
-
+    bgra_to_rgba(&mut pixels);
     RgbaImage::from_raw(width, height, pixels).context("creating RGBA image from pixel data")
+}
+
+/// Swaps B and R of every pixel, a pixel as one word so the loop vectorizes
+fn bgra_to_rgba(pixels: &mut [u8]) {
+    for chunk in pixels.chunks_exact_mut(4) {
+        let p = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        let p = (p & 0xff00_ff00) | ((p >> 16) & 0xff) | ((p & 0xff) << 16);
+        chunk.copy_from_slice(&p.to_le_bytes());
+    }
 }
 
 /// Whether `range` of the scene's polychrome sprites is one that is combined
