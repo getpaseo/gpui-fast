@@ -239,8 +239,17 @@ fn save(image: &RgbaImage, path: &Path) -> Result<()> {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("creating the screenshot folder {}", parent.display()))?;
     }
+    // Fast compression and one filter: a test's screenshot is looked at, not shipped, and the defaults took most of its time
+    let file = std::io::BufWriter::new(
+        std::fs::File::create(path).with_context(|| format!("creating the screenshot {}", path.display()))?,
+    );
+    let encoder = image::codecs::png::PngEncoder::new_with_quality(
+        file,
+        image::codecs::png::CompressionType::Fast,
+        image::codecs::png::FilterType::Sub,
+    );
     image
-        .save_with_format(path, image::ImageFormat::Png)
+        .write_with_encoder(encoder)
         .with_context(|| format!("writing the screenshot {}", path.display()))
 }
 
