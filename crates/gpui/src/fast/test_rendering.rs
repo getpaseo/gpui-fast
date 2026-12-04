@@ -234,23 +234,99 @@ fn screenshot_path(test_name: Option<&str>, name: &str) -> Result<PathBuf> {
         .join(format!("{}.png", file_stem(name)?)))
 }
 
+/// The keyword of the PNG text chunk that holds [`pixels_hash`] of the image.
+const PIXELS_KEYWORD: &[u8] = b"gpui-pixels";
+
+/// A hash of the image's size and pixels: eight lanes of multiply and xor, which
+/// run at memory speed where the PNG encoder takes a second a run. A word that
+/// differs keeps its lane different, as both steps are one to one.
+fn pixels_hash(image: &RgbaImage) -> u64 {
+    use std::hash::{Hash, Hasher};
+    const K: u64 = 0x9E37_79B9_7F4A_7C15;
+    let data = image.as_raw().as_slice();
+    let chunks = data.chunks_exact(64);
+    let rest = chunks.remainder();
+    // Eight named lanes, not an array zipped with the words: at opt-level 1 that loop kept the lanes on the stack at ~3 instructions a byte
+    let (mut l0, mut l1, mut l2, mut l3) = (0u64, 0u64, 0u64, 0u64);
+    let (mut l4, mut l5, mut l6, mut l7) = (0u64, 0u64, 0u64, 0u64);
+    for chunk in chunks {
+        let words = chunk.as_ptr().cast::<u64>();
+        // SAFETY: the chunk is 64 bytes, read as eight words wherever it sits
+        unsafe {
+            l0 = (l0 ^ u64::from_le(words.read_unaligned())).wrapping_mul(K);
+            l1 = (l1 ^ u64::from_le(words.add(1).read_unaligned())).wrapping_mul(K);
+            l2 = (l2 ^ u64::from_le(words.add(2).read_unaligned())).wrapping_mul(K);
+            l3 = (l3 ^ u64::from_le(words.add(3).read_unaligned())).wrapping_mul(K);
+            l4 = (l4 ^ u64::from_le(words.add(4).read_unaligned())).wrapping_mul(K);
+            l5 = (l5 ^ u64::from_le(words.add(5).read_unaligned())).wrapping_mul(K);
+            l6 = (l6 ^ u64::from_le(words.add(6).read_unaligned())).wrapping_mul(K);
+            l7 = (l7 ^ u64::from_le(words.add(7).read_unaligned())).wrapping_mul(K);
+        }
+    }
+    let mut hasher = std::hash::DefaultHasher::new();
+    (image.width(), image.height(), [l0, l1, l2, l3, l4, l5, l6, l7], rest).hash(&mut hasher);
+    hasher.finish()
+}
+
+/// The PNG's `tEXt` chunk for `hash`.
+fn pixels_chunk(hash: u64) -> Vec<u8> {
+    let mut body = b"tEXt".to_vec();
+    body.extend_from_slice(PIXELS_KEYWORD);
+    body.push(0);
+    body.extend_from_slice(format!("{hash:016x}").as_bytes());
+    let mut chunk = ((body.len() - 4) as u32).to_be_bytes().to_vec();
+    chunk.extend_from_slice(&body);
+    chunk.extend_from_slice(&crc32(&body).to_be_bytes());
+    chunk
+}
+
+fn crc32(bytes: &[u8]) -> u32 {
+    let mut crc = !0u32;
+    for &byte in bytes {
+        crc ^= byte as u32;
+        for _ in 0..8 {
+            crc = (crc >> 1) ^ (0xEDB8_8320 & (crc & 1).wrapping_neg());
+        }
+    }
+    !crc
+}
+
+/// Whether the PNG at `path` was written by [`save`] from pixels with `hash`:
+/// its chunk sits right after the header, in the file's first bytes.
+fn holds_pixels(path: &Path, hash: u64) -> bool {
+    use std::io::Read as _;
+    let chunk = pixels_chunk(hash);
+    let mut head = vec![0; PNG_HEADER + chunk.len()];
+    std::fs::File::open(path)
+        .and_then(|mut file| file.read_exact(&mut head))
+        .is_ok_and(|()| head[PNG_HEADER..] == chunk[..])
+}
+
+/// The PNG signature and its `IHDR` chunk, which come first in every PNG.
+const PNG_HEADER: usize = 8 + 8 + 13 + 4;
+
 fn save(image: &RgbaImage, path: &Path) -> Result<()> {
+    // A screenshot that comes out the same as the file already there is left as it is, without encoding it again
+    let hash = pixels_hash(image);
+    if holds_pixels(path, hash) {
+        return Ok(());
+    }
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("creating the screenshot folder {}", parent.display()))?;
     }
     // Fast compression and one filter: a test's screenshot is looked at, not shipped, and the defaults took most of its time
-    let file = std::io::BufWriter::new(
-        std::fs::File::create(path).with_context(|| format!("creating the screenshot {}", path.display()))?,
-    );
+    let mut png = Vec::new();
     let encoder = image::codecs::png::PngEncoder::new_with_quality(
-        file,
+        &mut png,
         image::codecs::png::CompressionType::Fast,
         image::codecs::png::FilterType::Sub,
     );
     image
         .write_with_encoder(encoder)
-        .with_context(|| format!("writing the screenshot {}", path.display()))
+        .with_context(|| format!("encoding the screenshot {}", path.display()))?;
+    png.splice(PNG_HEADER..PNG_HEADER, pixels_chunk(hash));
+    std::fs::write(path, png).with_context(|| format!("writing the screenshot {}", path.display()))
 }
 
 impl VisualTestContext {

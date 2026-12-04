@@ -442,3 +442,25 @@ fn the_default_folder_is_under_the_target_dir(cx: &mut TestAppContext) {
         assert!(path.starts_with(target.join("gpui-screenshots")), "{path:?}");
     }
 }
+
+#[gpui::test(render)]
+fn a_screenshot_the_same_as_its_file_leaves_the_file_alone(cx: &mut TestAppContext) {
+    let mut cx = open_sample(cx);
+    let path = cx.screenshot("again").unwrap();
+    let written = std::fs::read(&path).unwrap();
+    let decoded = image::load_from_memory(&written).expect("the screenshot is a valid PNG").into_rgba8();
+    assert!(decoded == cx.screenshot_image().unwrap(), "the PNG holds other pixels than the frame");
+
+    let long_ago = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+    std::fs::File::options().write(true).open(&path).unwrap().set_modified(long_ago).unwrap();
+    cx.screenshot("again").unwrap();
+    assert_eq!(std::fs::metadata(&path).unwrap().modified().unwrap(), long_ago, "the same pixels were written again");
+
+    // A file that says it holds other pixels is written anew
+    let mut other = written.clone();
+    let at = other.windows(11).position(|w| w == b"gpui-pixels").unwrap() + 12;
+    other[at] = if other[at] == b'0' { b'1' } else { b'0' };
+    std::fs::write(&path, &other).unwrap();
+    cx.screenshot("again").unwrap();
+    assert!(std::fs::read(&path).unwrap() == written, "a file of other pixels was kept");
+}
