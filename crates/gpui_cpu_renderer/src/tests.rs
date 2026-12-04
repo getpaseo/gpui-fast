@@ -1153,6 +1153,33 @@ fn filling_an_opaque_quad_in_spans_draws_what_the_shader_draws() {
     }
 }
 
+/// One renderer reading back scenes that change, come back and repeat gives
+/// each the image a renderer that never saw the others gives it.
+#[test]
+fn a_frame_read_back_again_is_the_frame_drawn_anew() {
+    let mut reused = CpuHeadlessRenderer::new();
+    for seed in [1, 2, 1, 1, 3, 2, 4, 5, 6, 1] {
+        let frame_size = size(DevicePixels(120), DevicePixels(120));
+        let again = reused
+            .render_scene_to_image(&spanned_scene(seed), frame_size)
+            .expect("the scene renders");
+        let fresh = CpuHeadlessRenderer::new()
+            .render_scene_to_image(&spanned_scene(seed), frame_size)
+            .expect("the scene renders");
+        assert!(again == fresh, "seed {seed}: the reused renderer drew something else");
+    }
+    // A scene that differs in one quad's colour is drawn, not taken for the one before
+    let mut scene = spanned_scene(7);
+    let frame_size = size(DevicePixels(120), DevicePixels(120));
+    let before = reused.render_scene_to_image(&scene, frame_size).unwrap();
+    let last = scene.quads.len() - 1;
+    scene.quads[last].background = solid_background(color(0x123456));
+    scene.quads[last].bounds = rect(0., 0., 120., 120.);
+    scene.quads[last].content_mask = ClipMask::new(rect(0., 0., 120., 120.));
+    let after = reused.render_scene_to_image(&scene, frame_size).unwrap();
+    assert!(before != after, "the changed quad was not drawn");
+}
+
 #[test]
 fn the_rounded_clip_is_the_same_with_and_without_spans() {
     let mut images = Vec::new();

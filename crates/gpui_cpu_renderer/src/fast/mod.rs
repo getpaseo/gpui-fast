@@ -3,5 +3,6 @@
 
 pub(crate) mod bands;
 pub(crate) mod crop;
+pub(crate) mod fingerprint;
 pub(crate) mod interior;
 pub(crate) mod spans;

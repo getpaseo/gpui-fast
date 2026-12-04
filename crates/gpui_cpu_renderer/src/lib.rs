@@ -61,7 +61,12 @@ pub struct CpuHeadlessRenderer {
     /// spans of pixels. Always, but for the tests that check the spans against
     /// drawing every pixel.
     spans: bool,
+    /// The last frames drawn, by fingerprint, newest last.
+    frames: Vec<(u64, image::RgbaImage)>,
 }
+
+/// Frames kept for a frame read back again unchanged.
+const FRAMES_KEPT: usize = 4;
 
 static RENDERERS_CREATED: AtomicUsize = AtomicUsize::new(0);
 
@@ -77,12 +82,20 @@ impl CpuHeadlessRenderer {
         Self {
             atlas: Arc::new(CpuAtlas::default()),
             spans: true,
+            frames: Vec::new(),
         }
     }
 }
 
 impl CpuHeadlessRenderer {
     fn draw(&mut self, scene: &Scene, mut canvas: Canvas) -> Result<image::RgbaImage> {
+        let fingerprint = crate::fast::fingerprint::of(scene, &self.atlas, &canvas, self.spans);
+        if let Some(index) = self.frames.iter().position(|(seen, _)| *seen == fingerprint) {
+            let frame = self.frames.remove(index);
+            let image = frame.1.clone();
+            self.frames.push(frame);
+            return Ok(image);
+        }
         let mut drawing = Drawing {
             atlas: &self.atlas,
             canvas: &mut canvas,
@@ -91,7 +104,12 @@ impl CpuHeadlessRenderer {
             spans: self.spans,
         };
         drawing.scene(scene);
-        Ok(canvas.into_image())
+        let image = canvas.into_image();
+        if self.frames.len() == FRAMES_KEPT {
+            self.frames.remove(0);
+        }
+        self.frames.push((fingerprint, image.clone()));
+        Ok(image)
     }
 }
 
