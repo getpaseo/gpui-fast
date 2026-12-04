@@ -536,6 +536,21 @@ fn paint_line(
         &mut Window,
     ),
 ) -> Result<()> {
+    // A line whose rows are all far above or below the content mask paints nothing: the glyph test
+    // (`LineGlyphPainter::may_reach`) lets no glyph through and the scene drops its decorations. Skipping it outright
+    // saves walking its glyphs, which was most of painting a long text scrolled mostly out of view. The margin is
+    // generous: twice the tallest glyph box and the line height, beyond the reach the glyph test allows.
+    let mask = window.content_mask().bounds;
+    let reach = layout
+        .runs
+        .iter()
+        .map(|run| crate::fast::glyphs::bounding_box(window, cx, run.font_id, layout.font_size).size.height)
+        .fold(px(0.), Pixels::max);
+    let margin = (reach + line_height) * 2. + px(3.);
+    let rows_bottom = origin.y + line_height * (wrap_boundaries.len() + 1) as f32;
+    if rows_bottom + margin <= mask.top() || origin.y - margin >= mask.bottom() {
+        return Ok(());
+    }
     let line_bounds = line_paint_bounds(
         origin,
         layout,
