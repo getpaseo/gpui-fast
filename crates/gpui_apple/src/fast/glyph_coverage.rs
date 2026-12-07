@@ -10,6 +10,8 @@
 use core_graphics::context::CGContext;
 use gpui::{Hsla, Rgba};
 use std::sync::OnceLock;
+#[cfg(any(target_os = "macos", test))]
+use std::sync::atomic::{AtomicU8, Ordering};
 
 const GAMMA: f32 = 1.7;
 const CONTRAST: f32 = 0.8;
@@ -17,6 +19,50 @@ const LEVELS: usize = 8;
 
 /// The level of a glyph whose coverage is left as rasterised.
 const UNADJUSTED: u8 = LEVELS as u8;
+
+#[cfg(any(target_os = "macos", test))]
+const OVERRIDE_UNSET: u8 = 0;
+#[cfg(any(target_os = "macos", test))]
+const OVERRIDE_OFF: u8 = 1;
+#[cfg(any(target_os = "macos", test))]
+const OVERRIDE_ON: u8 = 2;
+
+/// Per-text-system canvas font smoothing override (`None` follows the user's macOS preference).
+#[cfg(any(target_os = "macos", test))]
+#[derive(Default)]
+pub(crate) struct FontSmoothing(AtomicU8);
+
+#[cfg(any(target_os = "macos", test))]
+impl FontSmoothing {
+    pub(crate) fn set(&self, enabled: Option<bool>) {
+        let encoded = match enabled {
+            None => OVERRIDE_UNSET,
+            Some(false) => OVERRIDE_OFF,
+            Some(true) => OVERRIDE_ON,
+        };
+        self.0.store(encoded, Ordering::Relaxed);
+    }
+
+    pub(crate) fn get(&self) -> Option<bool> {
+        match self.0.load(Ordering::Relaxed) {
+            OVERRIDE_OFF => Some(false),
+            OVERRIDE_ON => Some(true),
+            _ => None,
+        }
+    }
+}
+
+/// Resolves the glyph coverage level for `color`, applying `override_state`
+/// when set and falling back to `platform_default` otherwise.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn dilation(
+    override_state: &FontSmoothing,
+    color: Hsla,
+    platform_default: fn() -> bool,
+) -> u8 {
+    let smoothing = override_state.get().unwrap_or_else(platform_default);
+    level_for_color(color, smoothing)
+}
 
 /// The luminance level, 0 to 7, a glyph painted in `color` uses, or the
 /// unadjusted level when the user turned font smoothing off.
@@ -71,7 +117,9 @@ fn table(level: u32) -> [u8; 256] {
 
 #[cfg(test)]
 mod tests {
-    use super::{Hsla, LEVELS, Rgba, UNADJUSTED, apply, level_for_color, tables};
+    use super::{
+        FontSmoothing, Hsla, LEVELS, Rgba, UNADJUSTED, apply, dilation, level_for_color, tables,
+    };
 
     #[test]
     fn full_and_no_coverage_are_unchanged() {
@@ -120,5 +168,105 @@ mod tests {
         assert_eq!(level_for_color(white, true), 7);
         assert_eq!(level_for_color(grey, true), 7);
         assert_eq!(level_for_color(white, false), UNADJUSTED);
+    }
+
+    #[test]
+    fn override_controls_dilation_and_resets_to_platform_default() {
+        fn default_on() -> bool {
+            true
+        }
+        fn default_off() -> bool {
+            false
+        }
+        fn unreachable_default() -> bool {
+            panic!("platform default must not be consulted while overridden");
+        }
+
+        let white = Hsla::from(Rgba {
+            r: 1.0,
+            g: 1.0,
+            b: 1.0,
+            a: 1.0,
+        });
+        let smoothing = FontSmoothing::default();
+        assert_eq!(smoothing.get(), None);
+        assert_eq!(dilation(&smoothing, white, default_on), 7);
+        assert_eq!(dilation(&smoothing, white, default_off), UNADJUSTED);
+
+        smoothing.set(Some(false));
+        assert_eq!(smoothing.get(), Some(false));
+        assert_eq!(dilation(&smoothing, white, unreachable_default), UNADJUSTED);
+
+        smoothing.set(Some(true));
+        assert_eq!(smoothing.get(), Some(true));
+        assert_eq!(dilation(&smoothing, white, unreachable_default), 7);
+
+        smoothing.set(None);
+        assert_eq!(smoothing.get(), None);
+        assert_eq!(dilation(&smoothing, white, default_on), 7);
+        assert_eq!(dilation(&smoothing, white, default_off), UNADJUSTED);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn apple_text_system_toggles_canvas_smoothing_without_cfpreferences() {
+        use crate::AppleTextSystem;
+        use gpui::{FontRun, PlatformTextSystem, RenderGlyphParams, font, point, px};
+
+        let fonts = AppleTextSystem::new();
+        assert_eq!(fonts.font_smoothing(), None);
+
+        let white = Hsla::from(Rgba {
+            r: 1.0,
+            g: 1.0,
+            b: 1.0,
+            a: 1.0,
+        });
+
+        fonts.set_font_smoothing(Some(false));
+        assert_eq!(fonts.font_smoothing(), Some(false));
+        let unsmoothed_dilation = fonts.glyph_dilation_for_color(white);
+        assert_eq!(unsmoothed_dilation, UNADJUSTED);
+
+        fonts.set_font_smoothing(Some(true));
+        assert_eq!(fonts.font_smoothing(), Some(true));
+        let smoothed_dilation = fonts.glyph_dilation_for_color(white);
+        assert_eq!(smoothed_dilation, 7);
+
+        let font_id = fonts.font_id(&font("Helvetica")).unwrap();
+        let layout = fonts.layout_line("H", px(14.), &[FontRun { font_id, len: 1 }]);
+        let glyph = &layout.runs[0].glyphs[0];
+        let base_params = RenderGlyphParams {
+            font_id,
+            glyph_id: glyph.id,
+            font_size: px(14.),
+            subpixel_variant: point(0, 0),
+            scale_factor: 1.,
+            is_emoji: false,
+            subpixel_rendering: false,
+            dilation: unsmoothed_dilation,
+        };
+        let bounds = fonts.glyph_raster_bounds(&base_params).unwrap();
+        let (_, unsmoothed_bytes) = fonts.rasterize_glyph(&base_params, bounds).unwrap();
+        let (_, smoothed_bytes) = fonts
+            .rasterize_glyph(
+                &RenderGlyphParams {
+                    dilation: smoothed_dilation,
+                    ..base_params
+                },
+                bounds,
+            )
+            .unwrap();
+        assert_eq!(unsmoothed_bytes.len(), smoothed_bytes.len());
+        assert!(
+            unsmoothed_bytes
+                .iter()
+                .zip(&smoothed_bytes)
+                .any(|(&raw, &boosted)| raw < boosted),
+            "white text smoothing should boost at least one anti-aliased edge pixel over unsmoothed coverage"
+        );
+
+        fonts.set_font_smoothing(None);
+        assert_eq!(fonts.font_smoothing(), None);
     }
 }

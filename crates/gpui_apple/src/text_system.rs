@@ -56,7 +56,10 @@ use crate::open_type::apply_features_and_fallbacks;
 const kCGImageAlphaOnly: u32 = 7;
 
 /// Apple text system using CoreText for font shaping.
-pub struct AppleTextSystem(RwLock<AppleTextSystemState>);
+pub struct AppleTextSystem(
+    RwLock<AppleTextSystemState>,
+    #[cfg(target_os = "macos")] crate::fast::glyph_coverage::FontSmoothing,
+);
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub(crate) struct FontKey {
@@ -80,17 +83,21 @@ struct AppleTextSystemState {
 impl AppleTextSystem {
     /// Create a new AppleTextSystem.
     pub fn new() -> Self {
-        Self(RwLock::new(AppleTextSystemState {
-            memory_source: MemSource::empty(),
-            system_source: SystemSource::new(),
-            fonts: Vec::new(),
-            font_selections: HashMap::default(),
-            font_ids_by_postscript_name: HashMap::default(),
-            font_ids_by_font_key: HashMap::default(),
-            postscript_names_by_font_id: HashMap::default(),
-            sized_fonts: crate::fast::text_system::SizedFonts::default(),
-            color_bitmap_fonts: crate::fast::color_bitmap_fonts::ColorBitmapFonts::default(),
-        }))
+        Self(
+            RwLock::new(AppleTextSystemState {
+                memory_source: MemSource::empty(),
+                system_source: SystemSource::new(),
+                fonts: Vec::new(),
+                font_selections: HashMap::default(),
+                font_ids_by_postscript_name: HashMap::default(),
+                font_ids_by_font_key: HashMap::default(),
+                postscript_names_by_font_id: HashMap::default(),
+                sized_fonts: crate::fast::text_system::SizedFonts::default(),
+                color_bitmap_fonts: crate::fast::color_bitmap_fonts::ColorBitmapFonts::default(),
+            }),
+            #[cfg(target_os = "macos")]
+            crate::fast::glyph_coverage::FontSmoothing::default(),
+        )
     }
 }
 
@@ -222,8 +229,18 @@ impl PlatformTextSystem for AppleTextSystem {
     }
 
     #[cfg(target_os = "macos")]
+    fn set_font_smoothing(&self, enabled: Option<bool>) {
+        crate::fast::glyph_coverage::FontSmoothing::set(&self.1, enabled);
+    }
+
+    #[cfg(target_os = "macos")]
+    fn font_smoothing(&self) -> Option<bool> {
+        crate::fast::glyph_coverage::FontSmoothing::get(&self.1)
+    }
+
+    #[cfg(target_os = "macos")]
     fn glyph_dilation_for_color(&self, color: Hsla) -> u8 {
-        crate::fast::glyph_coverage::level_for_color(color, font_smoothing_allowed_by_user())
+        crate::fast::glyph_coverage::dilation(&self.1, color, font_smoothing_allowed_by_user)
     }
 }
 

@@ -1641,6 +1641,16 @@ pub trait PlatformTextSystem: Send + Sync {
     fn glyph_dilation_for_color(&self, _color: Hsla) -> u8 {
         0
     }
+
+    /// Overrides canvas font smoothing (`None` follows the platform default).
+    fn set_font_smoothing(&self, enabled: Option<bool>) {
+        crate::fast::font_smoothing::default_set(enabled);
+    }
+
+    /// Returns the canvas font smoothing override (`None` follows the platform default).
+    fn font_smoothing(&self) -> Option<bool> {
+        crate::fast::font_smoothing::default_get()
+    }
 }
 
 #[expect(missing_docs)]

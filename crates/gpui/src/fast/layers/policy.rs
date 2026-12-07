@@ -122,6 +122,7 @@ struct LayerContext {
     opacity: f32,
     rem_size: Pixels,
     scale_factor: f32,
+    font_smoothing: Option<bool>,
 }
 
 impl LayerContext {
@@ -135,6 +136,7 @@ impl LayerContext {
             opacity: window.element_opacity,
             rem_size: window.rem_size(),
             scale_factor: window.scale_factor(),
+            font_smoothing: window.text_system().font_smoothing(),
         }
     }
 }
