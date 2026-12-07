@@ -77,6 +77,8 @@ pub(crate) fn level_for_color(color: Hsla, smoothing: bool) -> u8 {
 
 /// Fills glyphs with plain black and no font smoothing, so the mask holds raw coverage.
 pub(crate) fn begin_unsmoothed(cx: &CGContext) {
+    cx.set_allows_font_smoothing(false);
+    cx.set_should_smooth_fonts(false);
     cx.set_gray_fill_color(0.0, 1.0);
 }
 
