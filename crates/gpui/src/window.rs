@@ -1068,7 +1068,7 @@ pub(crate) struct Frame {
     /// `content_mask` are in on the window, for hitboxes inserted under one. Kept beside the
     /// hitboxes, not in them, so `Hitbox` keeps upstream's fields; a hitbox copied into another
     /// frame keeps its id, and its transform is copied with it.
-    pub(crate) hitbox_transforms: FxHashMap<HitboxId, std::rc::Rc<TransformationMatrix>>,
+    pub(crate) hitbox_transforms: HitboxTransforms,
     pub(crate) window_control_hitboxes: Vec<(WindowControlArea, Hitbox)>,
     pub(crate) deferred_draws: Vec<DeferredDraw>,
     pub(crate) input_handlers: Vec<Option<PlatformInputHandler>>,
@@ -1113,7 +1113,8 @@ pub(crate) struct PaintIndex {
 
 /// Hitbox transforms by hitbox id: a frame's (see `Frame::hitbox_transforms`), or those a record of
 /// some of its hitboxes keeps to put back when it carries them into a later frame.
-pub(crate) type HitboxTransforms = FxHashMap<HitboxId, std::rc::Rc<TransformationMatrix>>;
+pub(crate) type HitboxTransforms =
+    FxHashMap<HitboxId, std::rc::Rc<crate::fast::transform::HitboxPlacement>>;
 
 impl Frame {
     /// The transforms of `hitboxes`, which this frame holds, for a record keeping them.
@@ -1130,7 +1131,7 @@ impl Frame {
     /// Copies, from `transforms` of the frame they come from, the transforms of `hitboxes` copied into this frame.
     pub(crate) fn carry_hitbox_transforms(
         &mut self,
-        transforms: &FxHashMap<HitboxId, std::rc::Rc<TransformationMatrix>>,
+        transforms: &HitboxTransforms,
         hitboxes: &[Hitbox],
     ) {
         if transforms.is_empty() {
@@ -1244,12 +1245,11 @@ impl Frame {
             let bounds = hitbox.bounds.intersect(&hitbox.content_mask.bounds);
             let local = match self.hitbox_transforms.get(&hitbox.id) {
                 None => position,
-                Some(matrix) => {
-                    // A box that is flattened to a line or a point is never hit.
-                    let Some(inverse) = matrix.inverse() else {
+                Some(placement) => {
+                    let Some(local) = placement.local_position(position) else {
                         continue;
                     };
-                    inverse.transform_logical_point(position)
+                    local
                 }
             };
             if bounds.contains(&local) {
@@ -3770,7 +3770,7 @@ impl Window {
 
     /// Floors the near edge and ceils the far edge, producing a strict superset of the raw region.
     #[inline]
-    fn cover_bounds(&self, bounds: Bounds<Pixels>) -> Bounds<ScaledPixels> {
+    pub(crate) fn cover_bounds(&self, bounds: Bounds<Pixels>) -> Bounds<ScaledPixels> {
         let scale_factor = self.scale_factor();
         let left = floor_to_device_pixel(bounds.left().0, scale_factor);
         let top = floor_to_device_pixel(bounds.top().0, scale_factor);
@@ -4769,8 +4769,8 @@ impl Window {
         self.transformation = previous.compose(matrix);
         let scene_previous = self.next_frame.scene.push_transform(scaled);
         let result = f(self);
-        crate::fast::transform::pop_content_mask(self, fast_mask);
         self.next_frame.scene.pop_transform(scene_previous);
+        crate::fast::transform::pop_content_mask(self, fast_mask);
         self.transformation = previous;
         result
     }
@@ -6122,10 +6122,8 @@ impl Window {
             content_mask: content_mask.into(),
             behavior,
         };
-        if self.transformation != TransformationMatrix::unit() {
-            self.next_frame
-                .hitbox_transforms
-                .insert(id, std::rc::Rc::new(self.transformation));
+        if let Some(placement) = crate::fast::transform::HitboxPlacement::current(self) {
+            self.next_frame.hitbox_transforms.insert(id, placement);
         }
         self.next_frame.hitboxes.push(hitbox.clone());
         crate::fast::composition::record_input(self, id);

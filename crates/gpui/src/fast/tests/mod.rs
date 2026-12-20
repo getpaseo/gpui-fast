@@ -2,6 +2,7 @@
 
 mod a11y;
 mod cached_layout;
+mod clipping;
 mod dependencies;
 mod dispatch;
 mod dynamic_textures;

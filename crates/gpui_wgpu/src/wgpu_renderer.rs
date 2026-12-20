@@ -70,7 +70,7 @@ pub(crate) const TRANSFORM_CAPACITY: u64 = 16384;
 /// A `TransformationMatrix` in the shader: a 2x2 matrix then a translation.
 pub(crate) const TRANSFORM_SIZE: u64 = 24;
 /// A colour filter in the shader: twenty floats, four rows of five.
-pub(crate) const FILTER_SIZE: u64 = 80;
+pub(crate) const FILTER_SIZE: u64 = 128;
 /// Where the colour filters start in the transform buffer, after the matrices.
 pub(crate) const FILTER_OFFSET: u64 = TRANSFORM_CAPACITY * TRANSFORM_SIZE;
 

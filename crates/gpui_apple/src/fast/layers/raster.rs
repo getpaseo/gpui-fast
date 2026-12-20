@@ -230,7 +230,7 @@ fn write_instances(scene: &Scene, writer: &mut InstanceBufferWriter) -> Result<I
             content_mask: surface.content_mask,
         }))?,
         transforms: writer.write(scene.transforms.entries())?,
-        color_filters: writer.write(scene.transforms.filters())?,
+        color_filters: writer.write(scene.transforms.paints())?,
     })
 }
 

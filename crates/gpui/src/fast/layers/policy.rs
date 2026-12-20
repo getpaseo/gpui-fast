@@ -169,6 +169,7 @@ pub(crate) fn decide(
     if !super::active(window, cx)
         || window.fast_layers.painting.is_some()
         || window.transformation != crate::TransformationMatrix::unit()
+        || crate::fast::transform::screen_clip(window).is_some()
         || window
             .next_frame
             .scene

@@ -115,8 +115,8 @@ pub(crate) struct DirectXGlobalElements {
 const TRANSFORM_CAPACITY: usize = 16384;
 /// A `TransformationMatrix` in the shader: a 2x2 matrix then a translation.
 const TRANSFORM_SIZE: usize = 24;
-/// A `ColorFilter` in the shader: twenty floats.
-const FILTER_SIZE: usize = 80;
+/// An entry paint in the shader: a colour filter, then a clip mask.
+const FILTER_SIZE: usize = 128;
 
 struct Annotation<'a>(&'a ID3DUserDefinedAnnotation);
 
@@ -1145,7 +1145,7 @@ impl DirectXGlobalElements {
             update_buffer(
                 device_context,
                 &self.filter_buffer,
-                &table.filters()[..count],
+                &table.paints()[..count],
             )?;
         }
         unsafe {

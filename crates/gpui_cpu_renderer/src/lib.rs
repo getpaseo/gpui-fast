@@ -248,6 +248,8 @@ struct Placement {
     matrix: TransformationMatrix,
     inverse: Option<TransformationMatrix>,
     identity: bool,
+    /// The clip on screen that turned content is cut to.
+    screen_clip: Option<ClipMask<ScaledPixels>>,
 }
 
 impl Placement {
@@ -258,6 +260,18 @@ impl Placement {
             matrix,
             inverse: if identity { None } else { matrix.inverse() },
             identity,
+            screen_clip: scene.transforms.screen_clip(index),
+        }
+    }
+
+    /// How much of a device point the screen clip lets through.
+    fn screen_coverage(&self, device: V2) -> f32 {
+        match &self.screen_clip {
+            None => 1.,
+            Some(clip) if shade::inside_mask_rect(device, clip) => {
+                shade::content_mask_alpha(device, clip)
+            }
+            Some(_) => 0.,
         }
     }
 
@@ -477,7 +491,7 @@ impl Drawing<'_> {
                 if filtered {
                     color = shade::apply_color_filter(&filter, color);
                 }
-                color[3] *= clip_coverage(clips, device);
+                color[3] *= clip_coverage(clips, device) * placement.screen_coverage(device);
                 blend_pixel(pixel, color);
             }
         });
