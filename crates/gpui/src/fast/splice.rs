@@ -419,10 +419,9 @@ impl Window {
         // A gap is built without the transforms of the views around it, so a
         // view drawn under one is built with the view around it instead.
         if gaps.iter().any(|&gap| {
-            self.rendered_frame.retained.records[gap]
-                .context
-                .transformation
-                != crate::TransformationMatrix::unit()
+            let context = &self.rendered_frame.retained.records[gap].context;
+            context.transformation != crate::TransformationMatrix::unit()
+                || context.screen_clip.is_some()
         }) {
             return None;
         }

@@ -6,7 +6,7 @@ mod clipping;
 
 use gpui::TestAppContext;
 
-macro_rules! checks {
+macro_rules! cpu_checks {
     ($($check:ident),* $(,)?) => {
         mod cpu {
             use super::*;
@@ -18,7 +18,11 @@ macro_rules! checks {
                 }
             )*
         }
+    };
+}
 
+macro_rules! gpu_checks {
+    ($($check:ident),* $(,)?) => {
         mod gpu {
             use super::*;
 
@@ -36,7 +40,15 @@ macro_rules! checks {
     };
 }
 
-checks!(
+// The CPU renderer draws no effect groups, so only a GPU checks those.
+cpu_checks!(
+    turned_primitives_stay_inside_their_clip,
+    turned_content_is_cut_at_rounded_corners,
+    nested_turns_stay_inside_the_outer_clip,
+    a_path_moved_into_a_rounded_clip_is_drawn,
+);
+
+gpu_checks!(
     translucent_group_in_a_rounded_clip_is_drawn,
     turned_primitives_stay_inside_their_clip,
     turned_content_is_cut_at_rounded_corners,

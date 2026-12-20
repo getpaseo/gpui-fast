@@ -8,14 +8,14 @@
 //! Renderers evaluate the independent padding edges in colour fragments;
 //! rounded groups do not allocate intermediate render targets.
 
-use crate::fast::transform::push_rebuilt_layer;
+use crate::fast::transform::{ScreenMove, TransformEntry, push_rebuilt_layer};
 use std::mem;
 
 use crate::fast::rounded_clip::{ClipOperation, Shape};
 use crate::{
     AtlasTextureId, AtlasTextureKind, AtlasTile, ColorFilter, ClipMask, LayerContent,
     LayerFrame, LayerKey, PolychromeSprite, Rgba, ScaledPixels, Scene, TileId, TransformIndex,
-    TransformationMatrix,
+    TransformTable, TransformationMatrix,
     scene::{PaintOperation, Primitive},
 };
 
@@ -43,6 +43,10 @@ pub(crate) fn compile(scene: &mut Scene) {
         .cloned()
         .collect();
     let transforms = scene.transforms.clone();
+    // The one table every scene of the frame shares, as renderers upload only
+    // the frame's own: entries made here go into it, whichever scene they are
+    // for.
+    let mut table = transforms.clone();
     let new_scene = || {
         let mut scene = Scene::default();
         scene.layers.frames = layers.clone();
@@ -92,6 +96,7 @@ pub(crate) fn compile(scene: &mut Scene) {
                     continue;
                 }
                 child.layers.frames.push(geometry(shape));
+                child.transforms = table.clone();
                 child.finish();
                 let (in_frame, parent) = target(&mut open, &mut root, group);
                 let key = LayerKey(0x0100_0000 + parent.layers.frames.len() as u32);
@@ -103,6 +108,7 @@ pub(crate) fn compile(scene: &mut Scene) {
                     content: LayerContent::from(child),
                     dirty_tiles: Vec::new(),
                 });
+                mem::swap(&mut parent.transforms, &mut table);
                 let transform = if in_frame {
                     parent.transforms.intern_in_group(
                         TransformationMatrix::unit(),
@@ -135,11 +141,13 @@ pub(crate) fn compile(scene: &mut Scene) {
                     transform,
                     false,
                 );
+                mem::swap(&mut parent.transforms, &mut table);
             }
             PaintOperation::Primitive(primitive) => {
                 let group = primitive_group(primitive, &scene.transforms);
                 let index = primitive.transform_index();
                 let (in_frame, target) = target(&mut open, &mut root, group);
+                mem::swap(&mut target.transforms, &mut table);
                 let index = match (in_frame, group, primitive) {
                     (true, group, Primitive::Path(_)) if group != 0 => {
                         target.transforms.intern_in_group(
@@ -149,14 +157,16 @@ pub(crate) fn compile(scene: &mut Scene) {
                         )
                     }
                     (false, group, Primitive::Path(_)) if group != 0 => TransformIndex::IDENTITY,
-                    (false, group, _) if group != 0 => target.transforms.intern_in_group(
-                        target.transforms.get(index),
-                        target.transforms.filter(index),
-                        0,
-                    ),
+                    (false, group, _) if group != 0 => {
+                        let entry = target.transforms.entry(index);
+                        target
+                            .transforms
+                            .intern_entry(TransformEntry { group: 0, ..entry })
+                    }
                     _ => index,
                 };
                 target.insert_under(primitive.clone(), index, false);
+                mem::swap(&mut target.transforms, &mut table);
             }
             // Its primitives keep their transforms, and the scope scenes have
             // none current.
@@ -179,6 +189,7 @@ pub(crate) fn compile(scene: &mut Scene) {
         "balanced rounded clips"
     );
     let mut compiled = root;
+    compiled.transforms = table;
     compiled.groups = mem::take(&mut scene.groups);
     compiled.paint_operations = operations;
     compiled.fast_rounded_clip = mem::take(&mut scene.fast_rounded_clip);
@@ -245,8 +256,14 @@ fn scope_groups(operations: &[PaintOperation], transforms: &crate::TransformTabl
 }
 
 /// Gives `group`'s scene the clip scopes its sprites composite, moved by
-/// `(dx, dy)` with the rest of what it draws.
-pub(crate) fn move_clips(group: &mut Scene, frames: &[LayerFrame], dx: f32, dy: f32) {
+/// `(dx, dy)` with the rest of what it draws. `table` is the frame's.
+pub(crate) fn move_clips(
+    group: &mut Scene,
+    table: &mut TransformTable,
+    frames: &[LayerFrame],
+    dx: f32,
+    dy: f32,
+) {
     let delta = crate::point(ScaledPixels(dx), ScaledPixels(dy));
     for sprite in &group.polychrome_sprites {
         let index = sprite.tile.texture_id.index;
@@ -256,41 +273,54 @@ pub(crate) fn move_clips(group: &mut Scene, frames: &[LayerFrame], dx: f32, dy: 
         }
         let key = LayerKey(0x0100_0000 + index - CLIP_TEXTURE_BASE);
         if let Some(frame) = frames.iter().find(|frame| frame.key == key) {
-            group.layers.frames.push(translated_frame(frame, delta));
+            group
+                .layers
+                .frames
+                .push(translated_frame(frame, table, delta));
         }
     }
 }
 
-fn translated_frame(frame: &LayerFrame, delta: crate::Point<ScaledPixels>) -> LayerFrame {
+fn translated_frame(
+    frame: &LayerFrame,
+    table: &mut TransformTable,
+    delta: crate::Point<ScaledPixels>,
+) -> LayerFrame {
     let mut moved = frame.clone();
     if let Some(content) = frame.content.scene() {
-        moved.content = LayerContent::from(translated_scene(content, delta));
+        moved.content = LayerContent::from(translated_scene(content, table, delta));
     }
     moved
 }
 
-fn translated_scene(scene: &Scene, delta: crate::Point<ScaledPixels>) -> Scene {
+fn translated_scene(
+    scene: &Scene,
+    table: &mut TransformTable,
+    delta: crate::Point<ScaledPixels>,
+) -> Scene {
     let mut moved = Scene::default();
-    moved.transforms = scene.transforms.clone();
     moved.layers.frames = scene
         .layers
         .frames
         .iter()
         .map(|frame| {
             if frame.key.0 >= 0x0100_0000 && frame.key != GEOMETRY_KEY {
-                translated_frame(frame, delta)
+                translated_frame(frame, table, delta)
             } else {
                 frame.clone()
             }
         })
         .collect();
+    let mut screen_move = ScreenMove::new(delta);
+    mem::swap(&mut moved.transforms, table);
     for operation in &scene.paint_operations {
         match operation {
-            PaintOperation::Primitive(primitive) => moved.insert_under(
-                crate::fast::layers::scene::translate_primitive(primitive, delta),
-                primitive.transform_index(),
-                false,
-            ),
+            PaintOperation::Primitive(primitive) => {
+                let mut primitive = primitive.clone();
+                screen_move.apply(&mut moved.transforms, &mut primitive);
+                let index = primitive.transform_index();
+                moved.insert_under(primitive, index, false);
+            }
             PaintOperation::StartLayer(bounds) => moved.push_layer(crate::Bounds {
                 origin: bounds.origin + delta,
                 size: bounds.size,
@@ -299,6 +329,8 @@ fn translated_scene(scene: &Scene, delta: crate::Point<ScaledPixels>) -> Scene {
             PaintOperation::FastRoundedClip(_) => {}
         }
     }
+    mem::swap(&mut moved.transforms, table);
+    moved.transforms = table.clone();
     moved.finish();
     moved
 }

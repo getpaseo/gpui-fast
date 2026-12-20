@@ -6,8 +6,8 @@
 use std::{f32::consts::FRAC_PI_4, sync::Arc};
 
 use gpui::{
-    AnyElement, App, AppContext as _, Bounds, BoxShadow, ClipMask, Context, Corners, Element,
-    ElementId, GlobalElementId, InspectorElementId, InteractiveElement as _, IntoElement, LayoutId,
+    AnyElement, App, Bounds, BoxShadow, ClipMask, Context, Corners, Element, ElementId,
+    GlobalElementId, InspectorElementId, InteractiveElement as _, IntoElement, LayoutId,
     ParentElement as _, PathBuilder, Pixels, Point, Radians, Render, RenderImage, ScrollHandle,
     StatefulInteractiveElement as _, Styled as _, TestAppContext, TestRendering,
     TransformationMatrix, UnderlineStyle, VisualTestContext, Window, canvas, div, fill, point, px,

@@ -102,7 +102,7 @@ impl ColorFilter {
         ColorFilter { rows }
     }
 
-    fn bits(&self) -> [u32; 20] {
+    pub(crate) fn bits(&self) -> [u32; 20] {
         let mut bits = [0; 20];
         for (i, value) in self.rows.iter().flatten().enumerate() {
             bits[i] = value.to_bits();
@@ -123,21 +123,21 @@ impl Default for ColorFilter {
 /// primitive, so a shader reads one.
 #[derive(Debug, Clone)]
 pub struct TransformTable {
-    entries: Vec<TransformationMatrix>,
-    filters: Vec<ColorFilter>,
+    pub(crate) entries: Vec<TransformationMatrix>,
+    pub(crate) paints: Vec<crate::fast::transform::TransformPaint>,
     /// The effect group each entry's primitives belong to; 0 for none. Not
     /// uploaded: the renderer draws a group's primitives into the group's own
     /// texture.
-    groups: Vec<u32>,
-    lookup: std::collections::HashMap<[u32; 27], u32>,
-    filtered: bool,
+    pub(crate) groups: Vec<u32>,
+    pub(crate) lookup: std::collections::HashMap<crate::fast::transform::EntryKey, u32>,
+    pub(crate) filtered: bool,
 }
 
 impl Default for TransformTable {
     fn default() -> Self {
         Self {
             entries: vec![TransformationMatrix::unit()],
-            filters: vec![ColorFilter::IDENTITY],
+            paints: vec![crate::fast::transform::TransformPaint::IDENTITY],
             groups: vec![0],
             lookup: std::collections::HashMap::new(),
             filtered: false,
@@ -149,11 +149,6 @@ impl TransformTable {
     /// The entries, with the identity first.
     pub fn entries(&self) -> &[TransformationMatrix] {
         &self.entries
-    }
-
-    /// The colour filters, one per entry.
-    pub fn filters(&self) -> &[ColorFilter] {
-        &self.filters
     }
 
     /// Whether any entry has a colour filter.
@@ -172,15 +167,9 @@ impl TransformTable {
     /// The colour filter at `index`; the identity for an index the table does
     /// not hold.
     pub fn filter(&self, index: TransformIndex) -> ColorFilter {
-        self.filters
+        self.paints
             .get(index.0 as usize)
-            .copied()
-            .unwrap_or(ColorFilter::IDENTITY)
-    }
-
-    /// Whether the entry at `index` moves nothing.
-    pub(crate) fn is_unit(&self, index: TransformIndex) -> bool {
-        self.entries[index.0 as usize] == TransformationMatrix::unit()
+            .map_or(ColorFilter::IDENTITY, |paint| paint.filter)
     }
 
     /// The effect group `index` belongs to; 0 for none.
@@ -210,28 +199,17 @@ impl TransformTable {
         filter: ColorFilter,
         group: u32,
     ) -> TransformIndex {
-        if matrix == TransformationMatrix::unit() && filter.is_identity() && group == 0 {
-            return TransformIndex::IDENTITY;
-        }
-        let mut key = [0u32; 27];
-        key[..6].copy_from_slice(&matrix.bits());
-        key[6..26].copy_from_slice(&filter.bits());
-        key[26] = group;
-        if let Some(index) = self.lookup.get(&key) {
-            return TransformIndex(*index);
-        }
-        let index = self.entries.len() as u32;
-        self.entries.push(matrix);
-        self.filters.push(filter);
-        self.groups.push(group);
-        self.filtered |= !filter.is_identity();
-        self.lookup.insert(key, index);
-        TransformIndex(index)
+        self.intern_entry(crate::fast::transform::TransformEntry {
+            matrix,
+            filter,
+            group,
+            screen_clip: None,
+        })
     }
 
     fn clear(&mut self) {
         self.entries.truncate(1);
-        self.filters.truncate(1);
+        self.paints.truncate(1);
         self.groups.truncate(1);
         self.lookup.clear();
         self.filtered = false;
@@ -473,10 +451,9 @@ impl Scene {
     /// transform's space. Returns the previous index for [`Self::pop_transform`].
     pub fn push_transform(&mut self, matrix: TransformationMatrix) -> TransformIndex {
         let previous = self.current_transform;
-        let composed = self.transforms.get(previous).compose(matrix);
-        let filter = self.transforms.filter(previous);
-        let group = self.transforms.group(previous);
-        self.current_transform = self.transforms.intern_in_group(composed, filter, group);
+        let mut entry = self.transforms.entry(previous);
+        entry.matrix = entry.matrix.compose(matrix);
+        self.current_transform = self.transforms.intern_entry(entry);
         previous
     }
 
@@ -484,10 +461,9 @@ impl Scene {
     /// in force. Returns the previous index for [`Self::pop_transform`].
     pub fn push_color_filter(&mut self, filter: ColorFilter) -> TransformIndex {
         let previous = self.current_transform;
-        let combined = self.transforms.filter(previous).after(&filter);
-        let matrix = self.transforms.get(previous);
-        let group = self.transforms.group(previous);
-        self.current_transform = self.transforms.intern_in_group(matrix, combined, group);
+        let mut entry = self.transforms.entry(previous);
+        entry.filter = entry.filter.after(&filter);
+        self.current_transform = self.transforms.intern_entry(entry);
         previous
     }
 
@@ -531,11 +507,10 @@ impl Scene {
         let id = self.groups.len() as u32;
         // The colour filter in force outside colours the composited picture,
         // not what is painted into it.
-        self.current_transform = self.transforms.intern_in_group(
-            self.transforms.get(previous),
-            ColorFilter::IDENTITY,
-            id,
-        );
+        let mut entry = self.transforms.entry(previous);
+        entry.filter = ColorFilter::IDENTITY;
+        entry.group = id;
+        self.current_transform = self.transforms.intern_entry(entry);
         EffectGroupScope { previous, id }
     }
 
@@ -706,20 +681,14 @@ impl Scene {
         transform: TransformIndex,
         transform_paths: bool,
     ) {
-        let local_bounds = primitive
-            .bounds()
-            .intersect(&primitive.content_mask().bounds);
-
-        if local_bounds.is_empty() {
-            return;
-        }
         // Order and damage are decided by where the primitive lands on screen.
-        let clipped_bounds = if transform.is_identity() {
-            local_bounds
-        } else {
-            self.transforms
-                .get(transform)
-                .transform_bounds(&local_bounds)
+        let Some(clipped_bounds) = crate::fast::transform::screen_bounds(
+            &self.transforms,
+            &primitive,
+            transform,
+            transform_paths,
+        ) else {
+            return;
         };
         primitive.set_transform_index(transform);
         let group = self.transforms.group(transform);
@@ -733,7 +702,11 @@ impl Scene {
         }
         if transform_paths && !transform.is_identity() {
             if let Primitive::Path(path) = &mut primitive {
-                path.apply_transform(&self.transforms.get(transform));
+                crate::fast::transform::place_path(
+                    path,
+                    &self.transforms.get(transform),
+                    self.transforms.screen_clip(transform),
+                );
             }
         }
 
@@ -865,11 +838,11 @@ impl Scene {
                     if group == 0 && index != carried.0 || group != 0 {
                         carried = (
                             index,
-                            self.transforms.intern_in_group(
-                                prev_scene.transforms.get(index),
-                                prev_scene.transforms.filter(index),
-                                group,
-                            ),
+                            self.transforms
+                                .intern_entry(crate::fast::transform::TransformEntry {
+                                    group,
+                                    ..prev_scene.transforms.entry(index)
+                                }),
                         );
                     }
                     self.insert_under(primitive, carried.1, false);
@@ -1002,7 +975,7 @@ impl Primitive {
         }
     }
 
-    fn set_transform_index(&mut self, index: TransformIndex) {
+    pub(crate) fn set_transform_index(&mut self, index: TransformIndex) {
         match self {
             Primitive::Shadow(shadow) => shadow.transform_index = index.0,
             Primitive::Quad(quad) => quad.set_transform_index(index),
@@ -1986,7 +1959,7 @@ mod transform_tests {
         assert!(scene.transforms.has_filters());
         scene.clear();
         assert!(!scene.transforms.has_filters());
-        assert_eq!(scene.transforms.filters().len(), 1);
+        assert_eq!(scene.transforms.paints().len(), 1);
     }
 
     #[test]

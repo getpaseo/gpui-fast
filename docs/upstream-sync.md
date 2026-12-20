@@ -164,6 +164,12 @@ unchanged, and a new entry needs as good a reason.
   in a non-composited frame keyed by `u32::MAX`. The private wire format lives
   in `fast::rounded_clip_scene`; Metal, WGPU and Direct3D evaluate the clip
   stack directly without intermediate render targets.
+- `TransformTable::paints` gives renderers, for each entry, its colour filter
+  and the clip its primitives are cut by in device pixels
+  (`fast::transform::TransformPaint`, laid out as the shaders read it), and
+  `TransformTable::screen_clip` gives that clip alone. A turned primitive's
+  content mask is in its own space, so the window's clip has to be applied
+  after its transform.
 - With `test-support`, `Window::render_region_to_image`,
   `PlatformWindow::render_region_to_image` and
   `PlatformHeadlessRenderer::render_scene_region_to_image` draw one region of

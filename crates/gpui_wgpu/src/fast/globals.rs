@@ -52,14 +52,14 @@ pub(crate) fn write_globals(
     queue.write_buffer(buffer, renderer.gamma_offset, &bytes[2 * GLOBALS..]);
 }
 
-/// The transform table and colour filters last written to the transform buffer.
+/// The transform table and entry paints last written to the transform buffer.
 #[derive(Default)]
 pub(crate) struct UploadedTransforms {
     transforms: Vec<u8>,
     filters: Vec<u8>,
 }
 
-/// Writes the scene's transforms and colour filters to `buffer` when they
+/// Writes the scene's transforms and entry paints to `buffer` when they
 /// differ from the ones there. Entries past the buffer's capacity are dropped,
 /// so the primitives that use them are drawn as if the table did not reach them.
 pub(crate) fn write_transforms(
@@ -81,11 +81,27 @@ pub(crate) fn write_transforms(
         queue.write_buffer(buffer, 0, &bytes);
         uploaded.transforms = bytes;
     }
-    // A transformed primitive reads its filter even when none changes colour, so
-    // every entry has one.
+    // A transformed primitive reads its filter and screen clip even when neither
+    // changes anything, so every entry has them.
     let mut bytes = Vec::with_capacity(count * crate::wgpu_renderer::FILTER_SIZE as usize);
-    for filter in &table.filters()[..count] {
-        for value in filter.rows.iter().flatten() {
+    for paint in &table.paints()[..count] {
+        let clip = &paint.screen_clip;
+        let bounds = [clip.bounds, clip.rounded_bounds].map(|bounds| {
+            [
+                bounds.origin.x,
+                bounds.origin.y,
+                bounds.size.width,
+                bounds.size.height,
+            ]
+        });
+        let radii = [
+            clip.corner_radii.top_left,
+            clip.corner_radii.top_right,
+            clip.corner_radii.bottom_right,
+            clip.corner_radii.bottom_left,
+        ];
+        let clip = bounds.iter().flatten().chain(&radii).map(|value| value.0);
+        for value in paint.filter.rows.iter().flatten().copied().chain(clip) {
             bytes.extend_from_slice(&value.to_le_bytes());
         }
     }

@@ -9,10 +9,11 @@
 //! those scenes into textures before the frame's main pass, innermost group
 //! first, and the sprite [`Scene::end_effect_group`] inserted composites each.
 
+use crate::fast::transform::ScreenMove;
 use crate::{
     BLUR_HORIZONTAL_SPRITE, BLUR_VERTICAL_SPRITE, BlurPass, GROUP_BLURRED, GROUP_CONTENT,
-    GROUP_SCRATCH, GroupEffect, Path, PathId, PolychromeSprite, ScaledPixels, Scene, Shadow,
-    TransformIndex, TransformTable, Underline, scene::MonochromeSprite, scene::Quad,
+    GROUP_SCRATCH, GroupEffect, Path, PathId, PolychromeSprite, Primitive, ScaledPixels, Scene,
+    Shadow, TransformTable, Underline, point, scene::MonochromeSprite, scene::Quad,
     scene::SubpixelSprite,
 };
 
@@ -84,6 +85,7 @@ pub(crate) fn split_groups(scene: &mut Scene) {
         shift(sub, &mut table, -origin.x.0, -origin.y.0);
         crate::fast::rounded_clip_scene::move_clips(
             sub,
+            &mut table,
             &scene.layers.frames,
             -origin.x.0,
             -origin.y.0,
@@ -159,65 +161,25 @@ fn blur_scene(group: u32, from: u8, mode: u32, sigma: f32, size: (i32, i32)) -> 
 }
 
 /// Moves what `scene` draws by `(dx, dy)`, so that it can be drawn into a
-/// texture whose top-left corner is the group's. A primitive under a matrix
-/// gets a copy of it that moves by `(dx, dy)` after its own transform; one
-/// under none, and every path, is moved itself.
+/// texture whose top-left corner is the group's.
 fn shift(scene: &mut Scene, table: &mut TransformTable, dx: f32, dy: f32) {
-    let mut moved: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
-    let by = |bounds: &mut crate::Bounds<ScaledPixels>| {
-        bounds.origin.x.0 += dx;
-        bounds.origin.y.0 += dy;
-    };
-    // The index a primitive is drawn under in the group's texture, or `None`
-    // when it is moved itself.
-    let mut index_in_texture = |index: TransformIndex| -> Option<TransformIndex> {
-        if table.is_unit(index) {
-            return None;
-        }
-        let new = *moved.entry(index.0).or_insert_with(|| {
-            let mut matrix = table.get(index);
-            matrix.translation[0] += dx;
-            matrix.translation[1] += dy;
-            table
-                .intern_in_group(matrix, table.filter(index), table.group(index))
-                .0
-        });
-        Some(TransformIndex(new))
-    };
+    let mut moved = ScreenMove::new(point(ScaledPixels(dx), ScaledPixels(dy)));
     macro_rules! shift_all {
-        ($field:ident) => {
+        ($field:ident, $variant:ident) => {
             for item in &mut scene.$field {
-                match index_in_texture(TransformIndex(item.transform_index)) {
-                    Some(index) => item.transform_index = index.0,
-                    None => {
-                        by(&mut item.bounds);
-                        by(&mut item.content_mask.bounds);
-                    }
+                let mut primitive = Primitive::$variant(item.clone());
+                moved.apply(table, &mut primitive);
+                if let Primitive::$variant(shifted) = primitive {
+                    *item = shifted;
                 }
             }
         };
     }
-    shift_all!(shadows);
-    shift_all!(underlines);
-    shift_all!(monochrome_sprites);
-    shift_all!(subpixel_sprites);
-    shift_all!(polychrome_sprites);
-    for quad in &mut scene.quads {
-        match index_in_texture(quad.transform_index()) {
-            Some(index) => quad.set_transform_index(index),
-            None => {
-                by(&mut quad.bounds);
-                by(&mut quad.content_mask.bounds);
-            }
-        }
-    }
-    for path in &mut scene.paths {
-        by(&mut path.bounds);
-        by(&mut path.content_mask.bounds);
-        for vertex in &mut path.vertices {
-            vertex.xy_position.x.0 += dx;
-            vertex.xy_position.y.0 += dy;
-            by(&mut vertex.content_mask.bounds);
-        }
-    }
+    shift_all!(shadows, Shadow);
+    shift_all!(quads, Quad);
+    shift_all!(underlines, Underline);
+    shift_all!(monochrome_sprites, MonochromeSprite);
+    shift_all!(subpixel_sprites, SubpixelSprite);
+    shift_all!(polychrome_sprites, PolychromeSprite);
+    shift_all!(paths, Path);
 }

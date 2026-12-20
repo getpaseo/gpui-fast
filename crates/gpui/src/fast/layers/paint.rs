@@ -943,14 +943,12 @@ pub(crate) fn translated_scene(scene: &Scene, delta: Point<ScaledPixels>) -> (Sc
                     translated.insert_primitive(translate_primitive(primitive, delta + moved));
                 } else {
                     tileable = false;
-                    let mut matrix = scene.transforms.get(index);
-                    matrix.translation[0] += delta.x.0;
-                    matrix.translation[1] += delta.y.0;
-                    let index = translated.transforms.intern_in_group(
-                        matrix,
-                        scene.transforms.filter(index),
-                        0,
-                    );
+                    let mut entry = scene.transforms.entry(index);
+                    entry.matrix.translation[0] += delta.x.0;
+                    entry.matrix.translation[1] += delta.y.0;
+                    entry.screen_clip = entry.screen_clip.map(|clip| clip.translate(delta));
+                    entry.group = 0;
+                    let index = translated.transforms.intern_entry(entry);
                     translated.insert_under(primitive.clone(), index, false);
                 }
             }
@@ -974,18 +972,19 @@ pub(crate) fn translated_scene(scene: &Scene, delta: Point<ScaledPixels>) -> (Sc
 }
 
 /// What the transform at `index` of `scene` moves content by, if it only
-/// moves it: no scale, rotation, colour filter or effect group.
+/// moves it: no scale, rotation, colour filter, effect group or screen clip.
 fn translation_of(scene: &Scene, index: TransformIndex) -> Option<Point<ScaledPixels>> {
     let matrix = scene.transforms.get(index);
     (matrix.rotation_scale == [[1., 0.], [0., 1.]]
         && scene.transforms.filter(index).is_identity()
-        && scene.transforms.group(index) == 0)
-        .then(|| {
-            point(
-                ScaledPixels(matrix.translation[0]),
-                ScaledPixels(matrix.translation[1]),
-            )
-        })
+        && scene.transforms.group(index) == 0
+        && scene.transforms.screen_clip(index).is_none())
+    .then(|| {
+        point(
+            ScaledPixels(matrix.translation[0]),
+            ScaledPixels(matrix.translation[1]),
+        )
+    })
 }
 
 /// `offset`, a scroll offset about to be applied, moved to whole device

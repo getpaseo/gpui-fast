@@ -308,30 +308,38 @@ TransformationMatrix transform_at(uint index) {
 }
 
 
-struct ColorFilter {
+// What a transform table entry does to its primitives' colours: the colour
+// filter, and the clip on screen that turned content is cut to.
+struct EntryPaint {
     float4 c0;
     float4 c1;
     float4 c2;
     float4 c3;
     float4 c4;
+    ContentMask screen_clip;
 };
 
-StructuredBuffer<ColorFilter> color_filters: register(t3);
+StructuredBuffer<EntryPaint> entry_paints: register(t3);
 
-// Runs the colour filter at `index` over a fragment colour. The blend state
-// uses the source alpha, so the colour is not premultiplied and the matrix
-// applies to it as it is.
-float4 apply_color_filter(uint index, float4 c) {
+float screen_clip_alpha(uint index, float2 position);
+
+// Runs the colour filter at `index` over a fragment colour, and cuts it to the
+// entry's screen clip at `position`, the fragment's on the target. The blend
+// state uses the source alpha, so the colour is not premultiplied: the matrix
+// applies to it as it is, and coverage to the alpha alone.
+float4 apply_entry_paint(uint index, float2 position, float4 c) {
     if (index == 0u || c.a <= 0.0) {
         return c;
     }
-    ColorFilter f = color_filters[index];
+    EntryPaint f = entry_paints[index];
     float4 result;
     result.r = dot(c, f.c0) + f.c1.x;
     result.g = dot(c, float4(f.c1.y, f.c1.z, f.c1.w, f.c2.x)) + f.c2.y;
     result.b = dot(c, float4(f.c2.z, f.c2.w, f.c3.x, f.c3.y)) + f.c3.z;
     result.a = dot(c, float4(f.c3.w, f.c4.x, f.c4.y, f.c4.z)) + f.c4.w;
-    return saturate(result);
+    result = saturate(result);
+    result.a *= screen_clip_alpha(index, position);
+    return result;
 }
 
 float2 apply_transform(TransformationMatrix transformation, float2 position) {
@@ -378,6 +386,18 @@ float rounded_clip_alpha(float2 position, Bounds bounds, Corners corner_radii);
 
 float content_mask_alpha(float2 position, ContentMask mask) {
     return rounded_clip_alpha(position, mask.rounded_bounds, mask.corner_radii);
+}
+
+float screen_clip_alpha(uint index, float2 position) {
+    if (index == 0u) {
+        return 1.0;
+    }
+    ContentMask clip = entry_paints[index].screen_clip;
+    float2 high = clip.bounds.origin + clip.bounds.size;
+    if (any(position < clip.bounds.origin) || any(position > high)) {
+        return 0.0;
+    }
+    return content_mask_alpha(position, clip);
 }
 
 float quad_sdf(float2 pt, Bounds bounds, Corners corner_radii) {
@@ -950,7 +970,7 @@ float4 quad_fragment_body(QuadFragmentInput input) {
 }
 
 float4 quad_fragment(QuadFragmentInput input): SV_Target {
-    return apply_color_filter(quads[input.quad_id].border_style_and_transform >> 8u, quad_fragment_body(input));
+    return apply_entry_paint(quads[input.quad_id].border_style_and_transform >> 8u, input.position.xy, quad_fragment_body(input));
 }
 
 /*
@@ -1073,7 +1093,7 @@ float4 shadow_fragment_body(ShadowFragmentInput input) {
 }
 
 float4 shadow_fragment(ShadowFragmentInput input): SV_Target {
-    return apply_color_filter(shadows[input.shadow_id].transform_index, shadow_fragment_body(input));
+    return apply_entry_paint(shadows[input.shadow_id].transform_index, input.position.xy, shadow_fragment_body(input));
 }
 
 /*
@@ -1266,7 +1286,7 @@ float4 underline_fragment_body(UnderlineFragmentInput input) {
 }
 
 float4 underline_fragment(UnderlineFragmentInput input): SV_Target {
-    return apply_color_filter(underlines[input.underline_id].transform_index, underline_fragment_body(input));
+    return apply_entry_paint(underlines[input.underline_id].transform_index, input.position.xy, underline_fragment_body(input));
 }
 
 /*
@@ -1336,7 +1356,7 @@ float4 monochrome_sprite_fragment_body(MonochromeSpriteFragmentInput input) {
 }
 
 float4 monochrome_sprite_fragment(MonochromeSpriteFragmentInput input): SV_Target {
-    return apply_color_filter(mono_sprites[input.sprite_id].transform_index, monochrome_sprite_fragment_body(input));
+    return apply_entry_paint(mono_sprites[input.sprite_id].transform_index, input.position.xy, monochrome_sprite_fragment_body(input));
 }
 
 MonochromeSpriteVertexOutput subpixel_sprite_vertex(uint vertex_id: SV_VertexID, uint instance_id: SV_InstanceID) {
@@ -1354,7 +1374,8 @@ SubpixelSpriteFragmentOutput subpixel_sprite_fragment(MonochromeSpriteFragmentIn
     output.foreground = float4(input.color.rgb, 1.0f);
     MonochromeSprite sprite = mono_sprites[input.sprite_id];
     float2 frag_pos = fragment_position(input.position, input.local_position, sprite.transform_index);
-    float mask_alpha = content_mask_alpha(frag_pos, sprite.content_mask);
+    float mask_alpha = content_mask_alpha(frag_pos, sprite.content_mask)
+        * screen_clip_alpha(sprite.transform_index, input.position.xy);
     output.alpha = float4(input.color.a * alpha_corrected * mask_alpha, 1.0f);
     return output;
 }
@@ -1569,5 +1590,5 @@ float4 polychrome_sprite_fragment_body(PolychromeSpriteFragmentInput input) {
 }
 
 float4 polychrome_sprite_fragment(PolychromeSpriteFragmentInput input): SV_Target {
-    return apply_color_filter(poly_sprites[input.sprite_id].transform_index, polychrome_sprite_fragment_body(input));
+    return apply_entry_paint(poly_sprites[input.sprite_id].transform_index, input.position.xy, polychrome_sprite_fragment_body(input));
 }

@@ -2,30 +2,368 @@
 //!
 //! A content mask is in the space it was pushed in, and primitives are clipped
 //! in their own space, so the mask in force when a transform begins is carried
-//! into the transformed space. A layer is ordered by where it lands on screen,
-//! as its primitives are; one copied from another scene keeps the transforms
-//! its primitives had there.
+//! into the transformed space. A turned or skewed space holds no rectangle that
+//! is the clip on screen, only the box around it, so the transform table entry
+//! also records the clip where it is on screen: its screen clip. It culls, cuts
+//! the pixels and limits hit testing, and moves with its content.
+//!
+//! A layer is ordered by where it lands on screen, as its primitives are; one
+//! copied from another scene keeps the transforms its primitives had there.
 
+use crate::fast::layers::scene::move_primitive;
 use crate::{
-    Bounds, ClipMask, Corners, PaintOperation, Pixels, ScaledPixels, Scene, TransformIndex,
-    TransformTable, TransformationMatrix, Window, point,
+    Bounds, ClipMask, ColorFilter, Corners, PaintOperation, Path, Pixels, Point, Primitive,
+    ScaledPixels, Scene, TransformIndex, TransformTable, TransformationMatrix, Window, point, px,
+    size,
+};
+use collections::FxHashMap;
+
+/// What a renderer reads for a transform table entry besides its matrix.
+#[derive(Clone, Copy, Debug)]
+#[repr(C)]
+pub struct TransformPaint {
+    /// The colour filter in force.
+    pub filter: ColorFilter,
+    /// What the entry's primitives show inside, on screen, in device pixels.
+    /// A clip that cuts nothing for an entry without a screen clip.
+    pub screen_clip: ClipMask<ScaledPixels>,
+}
+
+impl TransformPaint {
+    pub(crate) const IDENTITY: Self = Self {
+        filter: ColorFilter::IDENTITY,
+        screen_clip: UNCLIPPED,
+    };
+}
+
+/// The screen clip of an entry that has none: far past any window.
+const UNCLIPPED: ClipMask<ScaledPixels> = {
+    let origin = ScaledPixels(-1.0e9);
+    let side = ScaledPixels(2.0e9);
+    let zero = ScaledPixels(0.);
+    let bounds = Bounds {
+        origin: Point {
+            x: origin,
+            y: origin,
+        },
+        size: crate::Size {
+            width: side,
+            height: side,
+        },
+    };
+    ClipMask {
+        bounds,
+        rounded_bounds: bounds,
+        corner_radii: Corners {
+            top_left: zero,
+            top_right: zero,
+            bottom_right: zero,
+            bottom_left: zero,
+        },
+    }
 };
 
-/// Pushes the content mask in force, mapped into the space `matrix` transforms
-/// from. Returns whether a mask was pushed, for [`pop_content_mask`].
-pub(crate) fn push_content_mask(window: &mut Window, matrix: &TransformationMatrix) -> bool {
+/// All of a transform table entry.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct TransformEntry {
+    pub(crate) matrix: TransformationMatrix,
+    pub(crate) filter: ColorFilter,
+    pub(crate) group: u32,
+    pub(crate) screen_clip: Option<ClipMask<ScaledPixels>>,
+}
+
+/// What tells one entry from another.
+pub(crate) type EntryKey = [u32; 39];
+
+impl TransformEntry {
+    fn key(&self) -> EntryKey {
+        let mut key = [0u32; 39];
+        key[..6].copy_from_slice(&self.matrix.bits());
+        key[6..26].copy_from_slice(&self.filter.bits());
+        key[26] = self.group;
+        let clip = self.screen_clip.unwrap_or(UNCLIPPED);
+        let values = [
+            clip.bounds.origin.x,
+            clip.bounds.origin.y,
+            clip.bounds.size.width,
+            clip.bounds.size.height,
+            clip.rounded_bounds.origin.x,
+            clip.rounded_bounds.origin.y,
+            clip.rounded_bounds.size.width,
+            clip.rounded_bounds.size.height,
+            clip.corner_radii.top_left,
+            clip.corner_radii.top_right,
+            clip.corner_radii.bottom_right,
+            clip.corner_radii.bottom_left,
+        ];
+        for (slot, value) in key[27..].iter_mut().zip(values) {
+            *slot = value.0.to_bits();
+        }
+        key
+    }
+}
+
+impl TransformTable {
+    /// The colour filter and screen clip of each entry, as renderers upload them.
+    pub fn paints(&self) -> &[TransformPaint] {
+        &self.paints
+    }
+
+    /// The clip on screen that primitives of the entry at `index` show inside.
+    pub fn screen_clip(&self, index: TransformIndex) -> Option<ClipMask<ScaledPixels>> {
+        let clip = self.paints.get(index.0 as usize)?.screen_clip;
+        (clip != UNCLIPPED).then_some(clip)
+    }
+
+    pub(crate) fn entry(&self, index: TransformIndex) -> TransformEntry {
+        TransformEntry {
+            matrix: self.get(index),
+            filter: self.filter(index),
+            group: self.group(index),
+            screen_clip: self.screen_clip(index),
+        }
+    }
+
+    /// The index of `entry`, adding it if the table does not hold it yet.
+    pub(crate) fn intern_entry(&mut self, entry: TransformEntry) -> TransformIndex {
+        if entry.matrix == TransformationMatrix::unit()
+            && entry.filter.is_identity()
+            && entry.group == 0
+            && entry.screen_clip.is_none()
+        {
+            return TransformIndex::IDENTITY;
+        }
+        let key = entry.key();
+        if let Some(index) = self.lookup.get(&key) {
+            return TransformIndex(*index);
+        }
+        let index = self.entries.len() as u32;
+        self.entries.push(entry.matrix);
+        self.paints.push(TransformPaint {
+            filter: entry.filter,
+            screen_clip: entry.screen_clip.unwrap_or(UNCLIPPED),
+        });
+        self.groups.push(entry.group);
+        self.filtered |= !entry.filter.is_identity();
+        self.lookup.insert(key, index);
+        TransformIndex(index)
+    }
+}
+
+/// Moves what is drawn under a table's entries by `delta` on screen, clips
+/// included: into an effect group's texture, whose corner is the group's.
+pub(crate) struct ScreenMove {
+    delta: Point<ScaledPixels>,
+    /// The entry each one already moved became, and whether its primitives are
+    /// moved themselves.
+    moved: FxHashMap<u32, (TransformIndex, bool)>,
+}
+
+impl ScreenMove {
+    pub(crate) fn new(delta: Point<ScaledPixels>) -> Self {
+        Self {
+            delta,
+            moved: FxHashMap::default(),
+        }
+    }
+
+    /// Moves `primitive`, drawn under an entry of `table`. One under an entry
+    /// that moves nothing, a path included, is moved itself; any other gets a
+    /// copy of its entry that moves it after its own transform.
+    pub(crate) fn apply(&mut self, table: &mut TransformTable, primitive: &mut Primitive) {
+        let index = primitive.transform_index();
+        if !index.is_identity() {
+            let delta = self.delta;
+            let (index, moves_itself) = *self.moved.entry(index.0).or_insert_with(|| {
+                let mut entry = table.entry(index);
+                entry.screen_clip = entry.screen_clip.map(|clip| clip.translate(delta));
+                let moves_itself = entry.matrix == TransformationMatrix::unit();
+                if !moves_itself {
+                    entry.matrix.translation[0] += delta.x.0;
+                    entry.matrix.translation[1] += delta.y.0;
+                }
+                (table.intern_entry(entry), moves_itself)
+            });
+            primitive.set_transform_index(index);
+            if !moves_itself {
+                return;
+            }
+        }
+        move_primitive(primitive, self.delta);
+    }
+}
+
+/// The clip on screen in force where `window` is drawing.
+pub(crate) fn screen_clip(window: &Window) -> Option<ClipMask<ScaledPixels>> {
+    let scene = &window.next_frame.scene;
+    scene.transforms.screen_clip(scene.current_transform)
+}
+
+/// Where `primitive`, drawn under the entry at `transform`, shows on screen, or
+/// `None` when its clips leave nothing of it.
+pub(crate) fn screen_bounds(
+    table: &TransformTable,
+    primitive: &Primitive,
+    transform: TransformIndex,
+    transform_paths: bool,
+) -> Option<Bounds<ScaledPixels>> {
+    let local = primitive
+        .bounds()
+        .intersect(&primitive.content_mask().bounds);
+    if local.is_empty() {
+        return None;
+    }
+    if transform.is_identity() {
+        return Some(local);
+    }
+    // A path copied from another scene is already where it was transformed to.
+    let placed = matches!(primitive, Primitive::Path(_)) && !transform_paths;
+    let screen = if placed {
+        local
+    } else {
+        table.get(transform).transform_bounds(&local)
+    };
+    match table.screen_clip(transform) {
+        Some(clip) => Some(screen.intersect(&clip.bounds)).filter(|bounds| !bounds.is_empty()),
+        None => Some(screen),
+    }
+}
+
+/// Transforms `path` and its masks by `matrix`, then cuts them to
+/// `screen_clip`: a path is drawn with no transform, so its mask is on screen.
+pub(crate) fn place_path(
+    path: &mut Path<ScaledPixels>,
+    matrix: &TransformationMatrix,
+    screen_clip: Option<ClipMask<ScaledPixels>>,
+) {
+    let [[a, b], [c, d]] = matrix.rotation_scale;
+    let place = |mask: &mut ClipMask<ScaledPixels>| {
+        if mask.is_rounded() {
+            if b == 0.0 && c == 0.0 {
+                let scale = (a.abs() + d.abs()) / 2.0;
+                mask.rounded_bounds = matrix.transform_bounds(&mask.rounded_bounds);
+                mask.corner_radii = mask
+                    .corner_radii
+                    .map(|radius| ScaledPixels(radius.0 * scale));
+            } else {
+                mask.corner_radii = Corners::default();
+            }
+        }
+        if let Some(clip) = &screen_clip {
+            mask.clip_to(clip);
+        }
+    };
+    path.apply_transform(matrix);
+    place(&mut path.content_mask);
+    for vertex in &mut path.vertices {
+        if !vertex.content_mask.bounds.is_empty() {
+            place(&mut vertex.content_mask);
+        }
+    }
+}
+
+/// Where a hitbox inserted under a transform can be hit.
+pub(crate) struct HitboxPlacement {
+    transform: TransformationMatrix,
+    screen_clip: Option<Bounds<Pixels>>,
+}
+
+impl HitboxPlacement {
+    /// The placement of a hitbox inserted now; `None` for one that is where its
+    /// bounds and content mask say.
+    pub(crate) fn current(window: &Window) -> Option<std::rc::Rc<Self>> {
+        let scale = window.scale_factor();
+        let mut screen_clip = screen_clip(window).map(|clip| {
+            let bounds = clip.bounds;
+            Bounds {
+                origin: point(px(bounds.origin.x.0 / scale), px(bounds.origin.y.0 / scale)),
+                size: size(
+                    px(bounds.size.width.0 / scale),
+                    px(bounds.size.height.0 / scale),
+                ),
+            }
+        });
+        // While a layer paints, its clip reaches past what shows of it.
+        if let Some(painting) = window.fast_layers.painting.as_ref() {
+            screen_clip = screen_clip.map(|clip| clip.intersect(&painting.viewport));
+        }
+        let transform = window.transformation;
+        (transform != TransformationMatrix::unit() || screen_clip.is_some()).then(|| {
+            std::rc::Rc::new(Self {
+                transform,
+                screen_clip,
+            })
+        })
+    }
+
+    /// `position` in the space of the hitbox, or `None` where it cannot be hit:
+    /// outside its screen clip, or flattened to a line or a point.
+    pub(crate) fn local_position(&self, position: Point<Pixels>) -> Option<Point<Pixels>> {
+        if let Some(clip) = &self.screen_clip
+            && !clip.contains(&position)
+        {
+            return None;
+        }
+        Some(self.transform.inverse()?.transform_logical_point(position))
+    }
+}
+
+/// What [`push_content_mask`] changed, for [`pop_content_mask`] to put back.
+pub(crate) struct PushedClip {
+    mask: bool,
+    transform: TransformIndex,
+}
+
+/// Carries the content mask in force into the space `matrix` transforms from,
+/// ahead of the transform. When the transform is the first to turn or skew what
+/// is drawn, the mask is also recorded where it is on screen.
+pub(crate) fn push_content_mask(window: &mut Window, matrix: &TransformationMatrix) -> PushedClip {
+    let transform = window.next_frame.scene.current_transform;
+    if is_axis_aligned(&window.transformation)
+        && !is_axis_aligned(&window.transformation.compose(*matrix))
+    {
+        push_screen_clip(window);
+    }
     let Some(inverse) = matrix.inverse() else {
-        return false;
+        return PushedClip {
+            mask: false,
+            transform,
+        };
     };
     let mask = map_content_mask(&window.clip_mask(), &inverse);
     window.content_mask_stack.push(mask);
-    true
+    PushedClip {
+        mask: true,
+        transform,
+    }
 }
 
-pub(crate) fn pop_content_mask(window: &mut Window, pushed: bool) {
-    if pushed {
+pub(crate) fn pop_content_mask(window: &mut Window, pushed: PushedClip) {
+    if pushed.mask {
         window.content_mask_stack.pop();
     }
+    window.next_frame.scene.current_transform = pushed.transform;
+}
+
+fn is_axis_aligned(matrix: &TransformationMatrix) -> bool {
+    let [[_, b], [c, _]] = matrix.rotation_scale;
+    b == 0.0 && c == 0.0
+}
+
+/// Makes the content mask in force, where it is on screen, the screen clip of
+/// what is drawn next.
+fn push_screen_clip(window: &mut Window) {
+    let mask = map_content_mask(&window.clip_mask(), &window.transformation);
+    let mut clip = mask
+        .scale(window.scale_factor())
+        .with_bounds(window.cover_bounds(mask.bounds));
+    let scene = &mut window.next_frame.scene;
+    let mut entry = scene.transforms.entry(scene.current_transform);
+    if let Some(outer) = entry.screen_clip {
+        clip.clip_to(&outer);
+    }
+    entry.screen_clip = Some(clip);
+    scene.current_transform = scene.transforms.intern_entry(entry);
 }
 
 /// `mask` mapped by `matrix`. Exact for translation and scale; under a rotation
@@ -49,9 +387,8 @@ fn map_content_mask(
         }
         Bounds::from_corners(min, max)
     };
-    let [[a, b], [c, d]] = matrix.rotation_scale;
-    let axis_aligned = b == 0.0 && c == 0.0;
-    if !mask.is_rounded() || !axis_aligned {
+    let [[a, _], [_, d]] = matrix.rotation_scale;
+    if !mask.is_rounded() || !is_axis_aligned(matrix) {
         return ClipMask::new(map(&mask.bounds));
     }
     let scale = (a.abs() + d.abs()) / 2.0;

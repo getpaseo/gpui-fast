@@ -319,6 +319,7 @@ pub(crate) fn painted(window: &mut Window, id: &GlobalElementId, painting: Paint
 /// kept, for the hitbox to be clipped anew once the content has scrolled.
 pub(crate) fn hitbox_mask(window: &mut Window) -> ClipMask<Pixels> {
     let mask = window.clip_mask();
+    let turned = crate::fast::transform::screen_clip(window).is_some();
     let Some(painting) = window.fast_layers.painting.as_mut() else {
         return mask;
     };
@@ -327,6 +328,11 @@ pub(crate) fn hitbox_mask(window: &mut Window) -> ClipMask<Pixels> {
         None => mask,
     };
     painting.input.hitbox_masks.push(noted);
+    // Turned, the mask is not in the viewport's space: the hitbox's placement
+    // clips it to the viewport instead.
+    if turned {
+        return mask;
+    }
     ClipMask::new(mask.bounds.intersect(&painting.viewport))
 }
 

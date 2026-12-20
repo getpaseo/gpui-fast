@@ -13,14 +13,16 @@
 @group(1) @binding(0) var<storage, read> b_mono_sprites: array<MonochromeSprite>;
 @group(1) @binding(0) var<storage, read> b_poly_sprites: array<PolychromeSprite>;
 
-struct ColorFilter {
-    m: array<f32, 20>,
+struct EntryPaint {
+    color_filter: array<f32, 20>,
+    screen_clip: ContentMask,
 }
 
-// One buffer holds both tables: the matrices, then the colour filters.
+// One buffer holds both tables: the matrices, then each entry's colour filter
+// and screen clip.
 struct Tables {
     transforms: array<TransformationMatrix, 16384>,
-    filters: array<ColorFilter, 16384>,
+    paints: array<EntryPaint, 16384>,
 }
 
 @group(0) @binding(2) var<storage, read> b_tables: Tables;
@@ -30,7 +32,11 @@ fn color_filters_available() -> bool {
 }
 
 fn color_filter_at(index: u32) -> array<f32, 20> {
-    return b_tables.filters[index].m;
+    return b_tables.paints[index].color_filter;
+}
+
+fn screen_clip_at(index: u32) -> ContentMask {
+    return b_tables.paints[index].screen_clip;
 }
 
 // Index 0 is the identity and the table is not read for it.

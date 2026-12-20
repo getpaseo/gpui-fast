@@ -58,7 +58,8 @@ fn fs_subpixel_sprite(input: SubpixelSpriteOutput) -> SubpixelSpriteFragmentOutp
     // The filter recolours the text colour; the coverage stays as sampled.
     out.foreground = vec4<f32>(apply_color_filter(sprite.transform_index, vec4<f32>(input.color.rgb, 1.0)).rgb, 1.0);
     let frag_pos = fragment_position(input.position, input.local_position, sprite.transform_index);
-    let mask_alpha = content_mask_alpha(frag_pos, sprite.content_mask);
+    let mask_alpha = content_mask_alpha(frag_pos, sprite.content_mask)
+        * screen_clip_alpha(sprite.transform_index, input.position.xy);
     out.alpha = vec4<f32>(input.color.a * alpha_corrected * mask_alpha, 1.0);
     return out;
 }

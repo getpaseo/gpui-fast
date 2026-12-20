@@ -18,24 +18,32 @@ float2 apply_transform(TransformationMatrix transformation, float2 position);
 float transform_margin(TransformationMatrix transformation);
 TransformationMatrix transform_at(constant TransformationMatrix *transforms, uint index);
 
-struct ColorFilter {
+// What a transform table entry does to its primitives' colours: the colour
+// filter, and the clip on screen that turned content is cut to.
+struct EntryPaint {
   float rows[20];
+  ClipMask_ScaledPixels screen_clip;
 };
 
-// Runs the colour filter at `index` over a fragment colour. The pipelines blend
-// with the source alpha, so the colour is not premultiplied and the matrix
-// applies to it as it is.
-float4 apply_color_filter(constant ColorFilter *filters, uint index, float4 c) {
+float screen_clip_alpha(float2 position, ClipMask_ScaledPixels clip);
+
+// Runs the colour filter at `index` over a fragment colour, and cuts it to the
+// entry's screen clip at `position`, the fragment's on the target. The
+// pipelines blend with the source alpha, so the colour is not premultiplied:
+// the matrix applies to it as it is, and coverage to the alpha alone.
+float4 apply_entry_paint(constant EntryPaint *paints, uint index, float2 position, float4 c) {
   if (index == 0u || c.a <= 0.0) {
     return c;
   }
-  constant float *m = filters[index].rows;
+  constant float *m = paints[index].rows;
   float4 out;
   out.r = m[0] * c.r + m[1] * c.g + m[2] * c.b + m[3] * c.a + m[4];
   out.g = m[5] * c.r + m[6] * c.g + m[7] * c.b + m[8] * c.a + m[9];
   out.b = m[10] * c.r + m[11] * c.g + m[12] * c.b + m[13] * c.a + m[14];
   out.a = m[15] * c.r + m[16] * c.g + m[17] * c.b + m[18] * c.a + m[19];
-  return saturate(out);
+  out = saturate(out);
+  out.a *= screen_clip_alpha(position, paints[index].screen_clip);
+  return out;
 }
 
 float4 clip_distances(float2 position, Bounds_ScaledPixels clip_bounds);
@@ -449,8 +457,8 @@ float4 quad_fragment_body(QuadFragmentInput input,
 
 fragment float4 quad_fragment(QuadFragmentInput input [[stage_in]],
     constant Quad *quads [[buffer(QuadInputIndex_Quads)]],
-    constant ColorFilter *filters [[buffer(9)]]) {
-  return apply_color_filter(filters, quads[input.quad_id].border_style_and_transform >> 8, quad_fragment_body(input, quads));
+    constant EntryPaint *paints [[buffer(9)]]) {
+  return apply_entry_paint(paints, quads[input.quad_id].border_style_and_transform >> 8, input.position.xy, quad_fragment_body(input, quads));
 }
 
 // Returns the dash velocity of a corner given the dash velocity of the two
@@ -629,8 +637,8 @@ float4 shadow_fragment_body(ShadowFragmentInput input,
 
 fragment float4 shadow_fragment(ShadowFragmentInput input [[stage_in]],
     constant Shadow *shadows [[buffer(ShadowInputIndex_Shadows)]],
-    constant ColorFilter *filters [[buffer(9)]]) {
-  return apply_color_filter(filters, shadows[input.shadow_id].transform_index, shadow_fragment_body(input, shadows));
+    constant EntryPaint *paints [[buffer(9)]]) {
+  return apply_entry_paint(paints, shadows[input.shadow_id].transform_index, input.position.xy, shadow_fragment_body(input, shadows));
 }
 
 struct UnderlineVertexOutput {
@@ -707,8 +715,8 @@ float4 underline_fragment_body(UnderlineFragmentInput input,
 
 fragment float4 underline_fragment(UnderlineFragmentInput input [[stage_in]],
     constant Underline *underlines [[buffer(UnderlineInputIndex_Underlines)]],
-    constant ColorFilter *filters [[buffer(9)]]) {
-  return apply_color_filter(filters, underlines[input.underline_id].transform_index, underline_fragment_body(input, underlines));
+    constant EntryPaint *paints [[buffer(9)]]) {
+  return apply_entry_paint(paints, underlines[input.underline_id].transform_index, input.position.xy, underline_fragment_body(input, underlines));
 }
 
 struct MonochromeSpriteVertexOutput {
@@ -783,8 +791,8 @@ float4 monochrome_sprite_fragment_body(
 fragment float4 monochrome_sprite_fragment(MonochromeSpriteFragmentInput input [[stage_in]],
     constant MonochromeSprite *sprites [[buffer(SpriteInputIndex_Sprites)]],
     texture2d<float> atlas_texture [[texture(SpriteInputIndex_AtlasTexture)]],
-    constant ColorFilter *filters [[buffer(9)]]) {
-  return apply_color_filter(filters, sprites[input.sprite_id].transform_index, monochrome_sprite_fragment_body(input, sprites, atlas_texture));
+    constant EntryPaint *paints [[buffer(9)]]) {
+  return apply_entry_paint(paints, sprites[input.sprite_id].transform_index, input.position.xy, monochrome_sprite_fragment_body(input, sprites, atlas_texture));
 }
 
 struct PolychromeSpriteVertexOutput {
@@ -1002,8 +1010,8 @@ fragment float4 polychrome_sprite_fragment(PolychromeSpriteFragmentInput input [
     constant PolychromeSprite *sprites [[buffer(SpriteInputIndex_Sprites)]],
     texture2d<float> atlas_texture [[texture(SpriteInputIndex_AtlasTexture)]],
     texture2d<float> backdrop [[texture(SpriteInputIndex_Backdrop)]],
-    constant ColorFilter *filters [[buffer(9)]]) {
-  return apply_color_filter(filters, sprites[input.sprite_id].transform_index, polychrome_sprite_fragment_body(input, sprites, atlas_texture, backdrop));
+    constant EntryPaint *paints [[buffer(9)]]) {
+  return apply_entry_paint(paints, sprites[input.sprite_id].transform_index, input.position.xy, polychrome_sprite_fragment_body(input, sprites, atlas_texture, backdrop));
 }
 
 struct PathRasterizationVertexOutput {
@@ -1387,6 +1395,15 @@ float pick_corner_radius(float2 center_to_point, Corners_ScaledPixels corner_rad
 // The rectangle itself is cut by the clip distances.
 float content_mask_alpha(float2 position, ClipMask_ScaledPixels mask) {
   return rounded_clip_alpha(position, mask.rounded_bounds, mask.corner_radii);
+}
+
+float screen_clip_alpha(float2 position, ClipMask_ScaledPixels clip) {
+  float2 low = float2(clip.bounds.origin.x, clip.bounds.origin.y);
+  float2 high = low + float2(clip.bounds.size.width, clip.bounds.size.height);
+  if (any(position < low) || any(position > high)) {
+    return 0.;
+  }
+  return content_mask_alpha(position, clip);
 }
 
 float rounded_clip_alpha(float2 position, Bounds_ScaledPixels bounds,

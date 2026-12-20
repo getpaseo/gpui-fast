@@ -229,3 +229,7 @@ fn color_filters_available() -> bool {
 fn color_filter_at(index: u32) -> array<f32, 20> {
     return array<f32, 20>();
 }
+
+fn screen_clip_at(index: u32) -> ContentMask {
+    return ContentMask();
+}

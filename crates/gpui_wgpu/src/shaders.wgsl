@@ -465,6 +465,31 @@ fn apply_color_filter(index: u32, color: vec4<f32>) -> vec4<f32> {
     return out;
 }
 
+// How much of the fragment at `position` on the target the screen clip of the
+// entry at `index` lets through: the clip turned content is cut to.
+fn screen_clip_alpha(index: u32, position: vec2<f32>) -> f32 {
+    if (index == 0u || !color_filters_available()) {
+        return 1.0;
+    }
+    let clip = screen_clip_at(index);
+    let high = clip.bounds.origin + clip.bounds.size;
+    if (any(position < clip.bounds.origin) || any(position > high)) {
+        return 0.0;
+    }
+    return content_mask_alpha(position, clip);
+}
+
+// What the entry at `index` does to a colour as `blend_color` leaves it: its
+// colour filter, then its screen clip.
+fn apply_entry_paint(index: u32, position: vec2<f32>, color: vec4<f32>) -> vec4<f32> {
+    let filtered = apply_color_filter(index, color);
+    let coverage = screen_clip_alpha(index, position);
+    if (globals.premultiplied_alpha != 0u) {
+        return filtered * coverage;
+    }
+    return vec4<f32>(filtered.rgb, filtered.a * coverage);
+}
+
 struct GradientColor {
     solid: vec4<f32>,
     color0: vec4<f32>,
@@ -992,7 +1017,7 @@ fn fs_quad_body(input: QuadVarying) -> vec4<f32> {
 
 @fragment
 fn fs_quad(input: QuadVarying) -> @location(0) vec4<f32> {
-    return apply_color_filter(load_quad(input.quad_id).border_style_and_transform >> 8u, fs_quad_body(input));
+    return apply_entry_paint(load_quad(input.quad_id).border_style_and_transform >> 8u, input.position.xy, fs_quad_body(input));
 }
 
 // Returns the dash velocity of a corner given the dash velocity of the two
@@ -1154,7 +1179,7 @@ fn fs_shadow_body(input: ShadowVarying) -> vec4<f32> {
 
 @fragment
 fn fs_shadow(input: ShadowVarying) -> @location(0) vec4<f32> {
-    return apply_color_filter(load_shadow(input.shadow_id).transform_index, fs_shadow_body(input));
+    return apply_entry_paint(load_shadow(input.shadow_id).transform_index, input.position.xy, fs_shadow_body(input));
 }
 
 // --- path rasterization --- //
@@ -1337,7 +1362,7 @@ fn fs_underline_body(input: UnderlineVarying) -> vec4<f32> {
 
 @fragment
 fn fs_underline(input: UnderlineVarying) -> @location(0) vec4<f32> {
-    return apply_color_filter(load_underline(input.underline_id).transform_index, fs_underline_body(input));
+    return apply_entry_paint(load_underline(input.underline_id).transform_index, input.position.xy, fs_underline_body(input));
 }
 
 // --- monochrome sprites --- //
@@ -1396,7 +1421,7 @@ fn fs_mono_sprite_body(input: MonoSpriteVarying) -> vec4<f32> {
 
 @fragment
 fn fs_mono_sprite(input: MonoSpriteVarying) -> @location(0) vec4<f32> {
-    return apply_color_filter(load_mono_sprite(input.sprite_id).transform_index, fs_mono_sprite_body(input));
+    return apply_entry_paint(load_mono_sprite(input.sprite_id).transform_index, input.position.xy, fs_mono_sprite_body(input));
 }
 
 // --- polychrome sprites --- //
@@ -1610,7 +1635,7 @@ fn fs_poly_sprite_body(input: PolySpriteVarying) -> vec4<f32> {
 
 @fragment
 fn fs_poly_sprite(input: PolySpriteVarying) -> @location(0) vec4<f32> {
-    return apply_color_filter(load_poly_sprite(input.sprite_id).transform_index, fs_poly_sprite_body(input));
+    return apply_entry_paint(load_poly_sprite(input.sprite_id).transform_index, input.position.xy, fs_poly_sprite_body(input));
 }
 
 // --- surfaces --- //

@@ -331,6 +331,7 @@ impl Unbuilt {
                         text_style: TextStyle::default(),
                         opacity: 1.,
                         transformation: crate::TransformationMatrix::unit(),
+                        screen_clip: None,
                     }),
                 },
                 hovers: Rc::from([]),
@@ -359,6 +360,7 @@ pub(crate) struct InheritedContext {
     pub(crate) text_style: TextStyle,
     pub(crate) opacity: f32,
     pub(crate) transformation: crate::TransformationMatrix,
+    pub(crate) screen_clip: Option<ClipMask<crate::ScaledPixels>>,
 }
 
 impl std::ops::Deref for RetainedContext {
@@ -949,6 +951,7 @@ impl Window {
             && context.bounds == bounds
             && context.opacity == self.element_opacity
             && context.transformation == self.transformation
+            && context.screen_clip == crate::fast::transform::screen_clip(self)
             && context.content_mask == self.clip_mask()
             && context.text_style == self.text_style()
             && context.composition_surface == crate::fast::composition::input_surface(self)
@@ -1348,6 +1351,7 @@ impl Window {
             text_style: self.text_style(),
             opacity: self.element_opacity,
             transformation: self.transformation,
+            screen_clip: crate::fast::transform::screen_clip(self),
         };
         let inherited = match &self.retained_state.last_inherited {
             Some(last) if **last == inherited => last.clone(),
