@@ -10,6 +10,8 @@
 
 #[path = "../../../gpui/src/fast/buffer_shrink.rs"]
 pub(crate) mod buffer_shrink;
+#[cfg(test)]
+mod clip_tests;
 #[cfg(feature = "font-kit")]
 pub(crate) mod color_bitmap_fonts;
 pub(crate) mod composition;
