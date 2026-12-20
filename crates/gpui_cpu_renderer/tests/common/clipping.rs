@@ -58,10 +58,13 @@ impl Render for Page {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         let painted = |draw: &Draw, height: f32| {
             let draw = draw.clone();
-            canvas(|_, _, _| {}, move |bounds, _, window, cx| draw(bounds, window, cx))
-                .w(px(SIDE))
-                .h(px(height))
-                .flex_shrink_0()
+            canvas(
+                |_, _, _| {},
+                move |bounds, _, window, cx| draw(bounds, window, cx),
+            )
+            .w(px(SIDE))
+            .h(px(height))
+            .flex_shrink_0()
         };
         let frame = || div().absolute().left(px(CLIP)).top(px(CLIP)).size(px(SIDE));
         let boxed = match &self.content {
@@ -165,11 +168,7 @@ fn at(x: f32, y: f32) -> Point<Pixels> {
 }
 
 /// Runs `paint` turned by 45° about `center`.
-fn turned(
-    window: &mut Window,
-    center: Point<Pixels>,
-    paint: impl FnOnce(&mut Window),
-) {
+fn turned(window: &mut Window, center: Point<Pixels>, paint: impl FnOnce(&mut Window)) {
     let quarter_turn = TransformationMatrix::unit().rotate(Radians(FRAC_PI_4));
     window.with_transformation_about(center, quarter_turn, paint);
 }
@@ -214,7 +213,13 @@ fn red_image() -> Arc<RenderImage> {
     Arc::new(RenderImage::new(vec![Frame::new(pixels)]))
 }
 
-fn paint(kind: Kind, image: &Arc<RenderImage>, center: Point<Pixels>, window: &mut Window, cx: &App) {
+fn paint(
+    kind: Kind,
+    image: &Arc<RenderImage>,
+    center: Point<Pixels>,
+    window: &mut Window,
+    cx: &App,
+) {
     let bounds = square(center, SHAPE);
     match kind {
         Kind::Quad => window.paint_quad(fill(bounds, rgb(0xff0000))),
@@ -274,9 +279,7 @@ impl Shot {
     /// The colour at a logical position.
     fn at(&self, x: f32, y: f32) -> [u8; 3] {
         let scale = self.scale as f32;
-        let pixel = self
-            .image
-            .get_pixel((x * scale) as u32, (y * scale) as u32);
+        let pixel = self.image.get_pixel((x * scale) as u32, (y * scale) as u32);
         [pixel[0], pixel[1], pixel[2]]
     }
 
@@ -317,7 +320,10 @@ impl Shot {
     }
 }
 
-fn open(cx: &mut TestAppContext, rendering: TestRendering) -> (VisualTestContext, gpui::Entity<Page>) {
+fn open(
+    cx: &mut TestAppContext,
+    rendering: TestRendering,
+) -> (VisualTestContext, gpui::Entity<Page>) {
     cx.enable_rendering(rendering);
     let window = cx.open_window(size(px(WINDOW), px(WINDOW)), |_, _| Page {
         content: Content::Clipped(Arc::new(|_, _, _| {})),
@@ -327,11 +333,7 @@ fn open(cx: &mut TestAppContext, rendering: TestRendering) -> (VisualTestContext
     (VisualTestContext::from_window(window.into(), cx), page)
 }
 
-fn shoot(
-    cx: &mut VisualTestContext,
-    page: &gpui::Entity<Page>,
-    content: Content,
-) -> Shot {
+fn shoot(cx: &mut VisualTestContext, page: &gpui::Entity<Page>, content: Content) -> Shot {
     let scrolled = matches!(content, Content::Scrolled(_));
     page.update(cx, |page, cx| {
         page.content = content;
@@ -378,10 +380,7 @@ pub fn translucent_group_in_a_rounded_clip_is_drawn(
 
 /// Every primitive turned across the edges of an `overflow_hidden` box is cut
 /// at them, and one turned wholly outside draws nothing.
-pub fn turned_primitives_stay_inside_their_clip(
-    cx: &mut TestAppContext,
-    rendering: TestRendering,
-) {
+pub fn turned_primitives_stay_inside_their_clip(cx: &mut TestAppContext, rendering: TestRendering) {
     let (mut cx, page) = open(cx, rendering);
     let image = red_image();
     let mut failures = Vec::new();
@@ -410,7 +409,10 @@ pub fn turned_primitives_stay_inside_their_clip(
             shot.check_contained(&mut failures, &what);
             // Each of the four shapes across an edge shows its inner half.
             if shot.inside() < (200 * shot.scale * shot.scale) as usize {
-                failures.push(format!("{what}: only {} pixels drawn inside", shot.inside()));
+                failures.push(format!(
+                    "{what}: only {} pixels drawn inside",
+                    shot.inside()
+                ));
             }
             if matches!(kind, Kind::Quad) {
                 for (x, y) in [
@@ -428,10 +430,7 @@ pub fn turned_primitives_stay_inside_their_clip(
 }
 
 /// A clip's corners stay round for content turned under it.
-pub fn turned_content_is_cut_at_rounded_corners(
-    cx: &mut TestAppContext,
-    rendering: TestRendering,
-) {
+pub fn turned_content_is_cut_at_rounded_corners(cx: &mut TestAppContext, rendering: TestRendering) {
     let (mut cx, page) = open(cx, rendering);
     let shot = shoot(
         &mut cx,
@@ -455,10 +454,7 @@ pub fn turned_content_is_cut_at_rounded_corners(
 
 /// A clip pushed between two turns cuts nothing loose from the clip outside
 /// them.
-pub fn nested_turns_stay_inside_the_outer_clip(
-    cx: &mut TestAppContext,
-    rendering: TestRendering,
-) {
+pub fn nested_turns_stay_inside_the_outer_clip(cx: &mut TestAppContext, rendering: TestRendering) {
     let (mut cx, page) = open(cx, rendering);
     let shot = shoot(
         &mut cx,
