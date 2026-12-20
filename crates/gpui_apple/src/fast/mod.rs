@@ -15,6 +15,7 @@ mod clip_tests;
 #[cfg(feature = "font-kit")]
 pub(crate) mod color_bitmap_fonts;
 pub(crate) mod composition;
+mod display_link_timing;
 pub(crate) mod dynamic_textures;
 pub(crate) mod effects;
 #[cfg(feature = "font-kit")]

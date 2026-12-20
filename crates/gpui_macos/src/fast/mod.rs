@@ -8,6 +8,9 @@
 //! tests — is written here, one file per topic.
 
 pub(crate) mod composition;
+pub(crate) mod driver_frames;
 pub(crate) mod frame_constraint;
 pub(crate) mod scale_override;
+pub(crate) mod scroll_input;
+pub(crate) mod scroll_resample;
 pub(crate) mod test_active;
