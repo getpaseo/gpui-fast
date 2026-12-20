@@ -175,6 +175,9 @@ unchanged, and a new entry needs as good a reason.
   `PlatformHeadlessRenderer::render_scene_region_to_image` draw one region of
   a frame (the CPU renderer draws only that region; the defaults crop a whole
   frame), so an element screenshot need not draw the window.
+- `gpui_apple`'s `DisplayLinkFrames` has a hidden `fast_tick` method
+  (`fast/display_link_timing.rs`), the link's timestamps, which
+  `gpui_macos` resamples scrolling against.
 - `crates/gpui/Cargo.toml` names this repository and sets `publish = false`.
 - Window composition, the API of
   [zed#62379](https://github.com/zed-industries/zed/pull/62379), which
@@ -272,7 +275,18 @@ differs.
 
 Upstream is [zed-industries/zed](https://github.com/zed-industries/zed). The
 commit our copy was taken from is `zed_commit` in `UPSTREAM`, and
-`import_commit` is our commit holding that copy unchanged. To take a newer zed:
+`import_commit` is our commit holding that copy unchanged.
+
+[zed#67486](https://github.com/zed-industries/zed/pull/67486) and
+[zed#67878](https://github.com/zed-industries/zed/pull/67878), which pace macOS
+windows from the view's `CADisplayLink`, are applied ahead of `zed_commit`.
+`script/check-upstream` counts them as changes of ours. At the first sync that
+passes them, take upstream's side in `gpui_apple/src/display_link.rs`,
+`gpui_apple/src/metal_renderer.rs`, `gpui_macos/src/display_link.rs` and
+`gpui_macos/src/window.rs`, put our hooks back, and delete this paragraph and
+the two `display_link.rs` lines of the allow-list.
+
+To take a newer zed:
 
 1. In a zed checkout, pick the new commit and run
    `script/import-upstream --zed <checkout> <commit>`. It starts a vendor

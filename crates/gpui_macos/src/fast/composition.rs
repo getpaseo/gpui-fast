@@ -548,6 +548,28 @@ fn forward_unhandled_scroll(state: &Rc<Mutex<MacWindowState>>, event: Id) {
     }
 }
 
+/// Whether a scroll at `event` goes on to a native view if GPUI declines it, so
+/// it has to be dispatched as it arrives.
+pub(crate) fn scroll_reaches_native(state: &Rc<Mutex<MacWindowState>>, event: Id) -> bool {
+    let input_order = {
+        let state = state.lock();
+        if state.fast_composition.forwarding_scroll {
+            return true;
+        }
+        state.fast_composition.input_order.clone()
+    };
+    if input_order.is_empty() {
+        return false;
+    }
+    let location: NSPoint = unsafe { msg_send![event, locationInWindow] };
+    input_order.iter().any(|layer| match layer {
+        InputLayer::Native(native) => {
+            !unsafe { native_scroll_target(*native as Id, location) }.is_null()
+        }
+        InputLayer::Gpui(_) => false,
+    })
+}
+
 /// A nested GPUI overlay can decline a wheel event after AppKit selected it.
 /// Query its native siblings below it without changing the view tree or geometry.
 unsafe fn native_scroll_target(native: Id, location: NSPoint) -> Id {
