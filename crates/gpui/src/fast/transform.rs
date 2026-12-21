@@ -105,9 +105,7 @@ impl TransformEntry {
     /// painting it `delta` away would give: a rotation or scale about a point
     /// of the content stays about that point.
     fn moved(mut self, delta: Point<ScaledPixels>) -> Self {
-        let [[a, b], [c, d]] = self.matrix.rotation_scale;
-        self.matrix.translation[0] += delta.x.0 - (a * delta.x.0 + b * delta.y.0);
-        self.matrix.translation[1] += delta.y.0 - (c * delta.x.0 + d * delta.y.0);
+        self.matrix = moved_with_content(self.matrix, delta.x.0, delta.y.0);
         self.screen_clip = self.screen_clip.map(|clip| clip.translate(delta));
         self
     }
@@ -137,6 +135,15 @@ impl TransformEntry {
         }
         key
     }
+}
+
+/// `matrix`, drawing content that has moved by (`x`, `y`) in its own
+/// coordinates and on screen, as it drew it where it was.
+fn moved_with_content(mut matrix: TransformationMatrix, x: f32, y: f32) -> TransformationMatrix {
+    let [[a, b], [c, d]] = matrix.rotation_scale;
+    matrix.translation[0] += x - (a * x + b * y);
+    matrix.translation[1] += y - (c * x + d * y);
+    matrix
 }
 
 impl TransformTable {
@@ -363,15 +370,28 @@ pub(crate) fn place_path(
 /// Where a hitbox inserted under a transform can be hit.
 pub(crate) struct HitboxPlacement {
     transform: TransformationMatrix,
+    /// The content's own clip on screen, which moves as the content scrolls.
     screen_clip: Option<Bounds<Pixels>>,
+    /// The viewport of the scroll layer the hitbox's content is in, which
+    /// stays where it is as the content scrolls.
+    viewport: Option<Bounds<Pixels>>,
+}
+
+/// Whether a hitbox inserted now is placed by a transform or a screen clip,
+/// so that its content mask is not in the window's space.
+pub(crate) fn places_hitboxes(window: &Window) -> bool {
+    window.transformation != TransformationMatrix::unit() || screen_clip(window).is_some()
 }
 
 impl HitboxPlacement {
     /// The placement of a hitbox inserted now; `None` for one that is where its
     /// bounds and content mask say.
     pub(crate) fn current(window: &Window) -> Option<std::rc::Rc<Self>> {
+        if !places_hitboxes(window) {
+            return None;
+        }
         let scale = window.scale_factor();
-        let mut screen_clip = screen_clip(window).map(|clip| {
+        let screen_clip = screen_clip(window).map(|clip| {
             let bounds = clip.bounds;
             Bounds {
                 origin: point(px(bounds.origin.x.0 / scale), px(bounds.origin.y.0 / scale)),
@@ -382,23 +402,45 @@ impl HitboxPlacement {
             }
         });
         // While a layer paints, its clip reaches past what shows of it.
-        if let Some(painting) = window.fast_layers.painting.as_ref() {
-            screen_clip = screen_clip.map(|clip| clip.intersect(&painting.viewport));
-        }
-        let transform = window.transformation;
-        (transform != TransformationMatrix::unit() || screen_clip.is_some()).then(|| {
-            std::rc::Rc::new(Self {
-                transform,
-                screen_clip,
-            })
+        let painting = window.fast_layers.painting.as_ref();
+        Some(std::rc::Rc::new(Self {
+            transform: window.transformation,
+            screen_clip,
+            viewport: painting.map(|painting| painting.viewport),
+        }))
+    }
+
+    /// The placement once the content has moved by `delta` under `viewport`.
+    pub(crate) fn moved(
+        &self,
+        delta: Point<Pixels>,
+        viewport: Bounds<Pixels>,
+    ) -> std::rc::Rc<Self> {
+        std::rc::Rc::new(Self {
+            transform: moved_with_content(self.transform, delta.x.0, delta.y.0),
+            screen_clip: self.screen_clip.map(|clip| Bounds {
+                origin: clip.origin + delta,
+                size: clip.size,
+            }),
+            viewport: Some(viewport),
         })
     }
 
     /// `position` in the space of the hitbox, or `None` where it cannot be hit:
     /// outside its screen clip, or flattened to a line or a point.
+    /// `bounds`, on the window, in the space of the hitbox.
+    pub(crate) fn local_bounds(&self, bounds: Bounds<Pixels>) -> Bounds<Pixels> {
+        local_bounds(bounds, &self.transform)
+    }
+
+    /// `position` in the space of the hitbox, or `None` where it cannot be hit:
+    /// outside its clips, or flattened to a line or a point.
     pub(crate) fn local_position(&self, position: Point<Pixels>) -> Option<Point<Pixels>> {
-        if let Some(clip) = &self.screen_clip
-            && !clip.contains(&position)
+        let clips = [&self.screen_clip, &self.viewport];
+        if clips
+            .into_iter()
+            .flatten()
+            .any(|clip| !clip.contains(&position))
         {
             return None;
         }
@@ -462,6 +504,18 @@ fn push_screen_clip(window: &mut Window) {
     }
     entry.screen_clip = Some(clip);
     scene.current_transform = scene.transforms.intern_entry(entry);
+}
+
+/// `bounds`, on the window, in the space `matrix` transforms from: the box
+/// around it under a rotation, and `bounds` itself where `matrix` has no
+/// inverse, under which nothing can be hit.
+pub(crate) fn local_bounds(
+    bounds: Bounds<Pixels>,
+    matrix: &TransformationMatrix,
+) -> Bounds<Pixels> {
+    matrix.inverse().map_or(bounds, |inverse| {
+        map_content_mask(&ClipMask::new(bounds), &inverse).bounds
+    })
 }
 
 /// `mask` mapped by `matrix`. Exact for translation and scale; under a rotation

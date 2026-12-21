@@ -41,6 +41,15 @@ pub enum Subject {
     PathInRoundedClip,
     /// A translucent group holding a turned square, inside a rounded clip.
     NestedInRoundedClip,
+    /// The whole scroll box painted through a colour filter, over a page
+    /// painted outside it, holding what tiles hold and what is drawn over
+    /// them: the rows, and a turned card under a square.
+    FilteredBox,
+    /// The same holding a faded group, which only a GPU draws.
+    FilteredBoxWithGroup,
+    /// The same through a filter that changes the page's white, which no tile
+    /// can then be cleared with.
+    DimmedBox,
 }
 
 /// Pixels of a frame, of 160 000, that may differ under a transform.
@@ -60,7 +69,10 @@ impl Subject {
             Subject::Turned
             | Subject::Scaled
             | Subject::CoveredTurned
-            | Subject::NestedInRoundedClip => TIES,
+            | Subject::NestedInRoundedClip
+            | Subject::FilteredBox
+            | Subject::FilteredBoxWithGroup
+            | Subject::DimmedBox => TIES,
             Subject::Filtered
             | Subject::FadedGroup
             | Subject::BlendedGroup
@@ -69,6 +81,20 @@ impl Subject {
             | Subject::MaskedGroup
             | Subject::PathInRoundedClip => 0,
         }
+    }
+
+    /// Whether the rows are labelled. Not under a filter: the CPU renderer
+    /// draws filtered text in greyscale in a frame, and subpixel in a tile.
+    fn labelled(self) -> bool {
+        !matches!(
+            self,
+            Subject::FilteredBox | Subject::FilteredBoxWithGroup | Subject::DimmedBox
+        )
+    }
+
+    /// Whether a layer composites the box rather than drawing it anew.
+    fn composites(self) -> bool {
+        !matches!(self, Subject::DimmedBox)
     }
 }
 
@@ -92,14 +118,15 @@ impl Render for Page {
             Start::Shown => 20.,
             Start::BelowTheWindow => 190.,
         };
+        let labelled = self.subject.labelled();
         let stripes = |range: std::ops::Range<usize>| {
-            range.map(|i| {
+            range.map(move |i| {
                 div()
                     .h(px(20.))
                     .flex_shrink_0()
                     .text_size(px(12.))
                     .bg(rgb(if i % 2 == 0 { 0xdbe4ff } else { 0xfff3bf }))
-                    .child(format!("row {i}"))
+                    .children(labelled.then(|| format!("row {i}")))
                     .into_any_element()
             })
         };
@@ -127,6 +154,13 @@ impl Render for Page {
         if self.rounded_box {
             scroller = scroller.rounded(px(24.)).overflow_clips_corners();
         }
+        let scroller = match self.subject {
+            Subject::FilteredBox | Subject::FilteredBoxWithGroup => {
+                wrapped(Effect::Filtered, scroller.into_any_element())
+            }
+            Subject::DimmedBox => wrapped(Effect::Dimmed, scroller.into_any_element()),
+            _ => scroller.into_any_element(),
+        };
         div().size_full().bg(rgb(0xffffff)).child(scroller)
     }
 }
@@ -223,6 +257,13 @@ fn subject(subject: Subject) -> AnyElement {
         Subject::BlurredGroup => wrapped(Effect::Blurred, overlapping_squares()),
         Subject::ShadowedGroup => wrapped(Effect::Shadowed, overlapping_squares()),
         Subject::MaskedGroup => wrapped(Effect::Masked, overlapping_squares()),
+        Subject::FilteredBox | Subject::DimmedBox => self::subject(Subject::CoveredTurned),
+        Subject::FilteredBoxWithGroup => div()
+            .absolute()
+            .size_full()
+            .child(wrapped(Effect::Turned, card()))
+            .child(wrapped(Effect::Faded, overlapping_squares()))
+            .into_any_element(),
         Subject::PathInRoundedClip => rounded_box(triangle()),
         Subject::NestedInRoundedClip => rounded_box(wrapped(
             Effect::Faded,
@@ -241,6 +282,7 @@ enum Effect {
     Turned,
     Scaled,
     Filtered,
+    Dimmed,
     Faded,
     Multiplied,
     Blurred,
@@ -333,6 +375,17 @@ impl Element for Wrapped {
                         [0., 0., 1., 0., 0.],
                         [0., 1., 0., 0., 0.],
                         [1., 0., 0., 0., 0.],
+                        [0., 0., 0., 1., 0.],
+                    ],
+                },
+                paint,
+            ),
+            Effect::Dimmed => window.with_color_filter(
+                ColorFilter {
+                    rows: [
+                        [0.5, 0., 0., 0., 0.],
+                        [0., 1., 0., 0., 0.],
+                        [0., 0., 1., 0., 0.],
                         [0., 0., 0., 1., 0.],
                     ],
                 },
@@ -461,9 +514,10 @@ pub fn scrolls_like_no_layer(cx: &mut TestAppContext, rendering: TestRendering, 
             }
         }
         let stats = layered.update(|window, _| window.layout_stats());
-        if stats.layer_frames_composited <= 50
-            || stats.layer_frames_repainted > 2
-            || stats.layers_demoted != 0
+        if subject.composites()
+            && (stats.layer_frames_composited <= 50
+                || stats.layer_frames_repainted > 2
+                || stats.layers_demoted != 0)
         {
             failures.push(format!(
                 "{subject:?} {start:?} rounded box: {rounded}: {} composited, {} repainted, \

@@ -95,12 +95,17 @@ impl Overlay {
 
     /// Draws the overlay into the frame with its content moved by
     /// `translation` into window space, clipped to the viewport, the current
-    /// content mask. To be drawn after the tiles.
+    /// content mask, and through the colour filter in force there, as the tiles
+    /// are. To be drawn after the tiles.
     pub(crate) fn draw(&self, window: &mut Window, translation: Point<ScaledPixels>) {
         if self.is_empty() {
             return;
         }
         let viewports = viewports(window);
+        let scene = &window.next_frame.scene;
+        // It colours what lands in the frame: what an effect group holds is
+        // coloured with the group's picture.
+        let filter = scene.transforms.filter(scene.current_transform);
         let scale = window.scale_factor();
         let window_bounds = Bounds {
             origin: Point::default(),
@@ -119,6 +124,9 @@ impl Overlay {
                             let scene = &mut window.next_frame.scene;
                             let mut outer = self.transforms.entry(primitive.transform_index());
                             outer.group = groups.get(&outer.group).copied().unwrap_or(0);
+                            if outer.group == 0 {
+                                outer.filter = filter.after(&outer.filter);
+                            }
                             let previous = scene.transforms.intern_entry(outer);
                             let current = scene.current_transform;
                             scene
@@ -135,6 +143,8 @@ impl Overlay {
                             continue;
                         };
                         entry.group = id;
+                    } else {
+                        entry.filter = filter.after(&entry.filter);
                     }
                     if !clip_to_viewport(window, &viewports, &mut primitive, &mut entry) {
                         continue;

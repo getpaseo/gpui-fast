@@ -4571,3 +4571,160 @@ mod overlay {
         });
     }
 }
+
+/// Hitboxes under a transform stay where their content shows while a layer
+/// composites it, as they are in a frame painted without a layer.
+mod turned_hitboxes {
+    use super::decisions::{LayerPage, page, scroll};
+    use super::invalidation::{draw, with_window};
+    use crate::{
+        AnyElement, Bounds, HitboxBehavior, IntoElement, ParentElement as _, Pixels, Radians,
+        Styled as _, TestAppContext, TransformationMatrix, Window, WindowHandle, canvas, div,
+        point, px, size,
+    };
+    use std::{collections::BTreeMap, rc::Rc};
+
+    /// The probes are 30 px high, and told apart by their widths.
+    const PROBE_HEIGHT: f32 = 30.;
+    const SCALED: f32 = 60.;
+    const TURNED: f32 = 61.;
+    const PLAIN: f32 = 62.;
+    const TURNED_IN_CLIP: f32 = 63.;
+
+    fn probe(width: f32, matrix: TransformationMatrix) -> impl IntoElement {
+        canvas(
+            move |bounds, window, _| {
+                window.with_transformation_about(bounds.center(), matrix, |window| {
+                    window.insert_hitbox(bounds, HitboxBehavior::Normal);
+                });
+            },
+            |_, _, _, _| {},
+        )
+        .w(px(width))
+        .h(px(PROBE_HEIGHT))
+    }
+
+    /// Every kind of probe, repeated down the content.
+    fn probes() -> AnyElement {
+        let unit = TransformationMatrix::unit;
+        let scaled = unit().scale(size(1.3, 1.3));
+        let turned = unit().rotate(Radians(std::f32::consts::FRAC_PI_6));
+        let at = |top: f32| div().absolute().top(px(top));
+        let mut content = div().relative().h(px(520.));
+        for group in 0..3 {
+            let top = 70. + 150. * group as f32;
+            content = content
+                .child(at(top).left(px(20.)).child(probe(SCALED, scaled)))
+                .child(at(top + 40.).left(px(110.)).child(probe(TURNED, turned)))
+                .child(at(top + 80.).left(px(20.)).child(probe(PLAIN, unit())))
+                .child(
+                    at(top + 80.).left(px(120.)).child(
+                        div()
+                            .w(px(40.))
+                            .h(px(PROBE_HEIGHT))
+                            .overflow_hidden()
+                            .child(probe(TURNED_IN_CLIP, turned)),
+                    ),
+                );
+        }
+        content.into_any_element()
+    }
+
+    /// Which probe widths are hit at each point of a grid reaching past the
+    /// scroll container's 200 × 100 px viewport, and, of each probe hit that
+    /// is not turned, what may be hit, in its own space, in tenths of a pixel.
+    /// A turned probe's content mask is only the box around its clips, which
+    /// its screen clips cut to shape.
+    #[derive(Debug, Default, PartialEq)]
+    struct Hits {
+        points: BTreeMap<(u32, u32), Vec<u32>>,
+        areas: BTreeMap<u32, Vec<[i32; 4]>>,
+    }
+
+    fn hits(window: &mut Window) -> Hits {
+        let frame = &window.rendered_frame;
+        let mut hits = Hits::default();
+        let tenths = |value: Pixels| (value.0 * 10.).round() as i32;
+        for y in 0..70 {
+            for x in 0..67 {
+                let position = point(px(x as f32 * 3. + 0.37), px(y as f32 * 2. + 0.37));
+                for id in frame.hit_test(position).ids {
+                    let hitbox = frame
+                        .hitboxes
+                        .iter()
+                        .find(|hitbox| hitbox.id == id)
+                        .expect("a hit hitbox is in the frame");
+                    if hitbox.bounds.size.height != px(PROBE_HEIGHT) {
+                        continue;
+                    }
+                    let width = hitbox.bounds.size.width.0 as u32;
+                    hits.points.entry((x, y)).or_default().push(width);
+                    if width != SCALED as u32 && width != PLAIN as u32 {
+                        continue;
+                    }
+                    let area: Bounds<Pixels> = hitbox.bounds.intersect(&hitbox.content_mask.bounds);
+                    let area = [
+                        tenths(area.origin.x),
+                        tenths(area.origin.y),
+                        tenths(area.size.width),
+                        tenths(area.size.height),
+                    ];
+                    let areas = hits.areas.entry(width).or_default();
+                    if !areas.contains(&area) {
+                        areas.push(area);
+                    }
+                }
+            }
+        }
+        hits
+    }
+
+    fn open(cx: &mut TestAppContext, layers: bool) -> WindowHandle<LayerPage> {
+        let handle = page(cx, false);
+        with_window(cx, handle.into(), |window, _| {
+            window.set_scroll_layers(layers)
+        });
+        handle
+            .update(cx, |page, _, cx| {
+                page.extra = Some(Rc::new(probes));
+                cx.notify();
+            })
+            .unwrap();
+        draw(cx, handle.into());
+        scroll(cx, handle.into(), -20.);
+        scroll(cx, handle.into(), -20.);
+        handle
+    }
+
+    #[crate::test]
+    fn transformed_hitboxes_scroll_with_their_content(cx: &mut TestAppContext) {
+        if !crate::fast::layers::COMPILED {
+            return;
+        }
+        let layered = open(cx, true);
+        let plain = open(cx, false);
+        with_window(cx, layered.into(), |window, _| window.reset_layout_stats());
+        let mut hit = std::collections::BTreeSet::new();
+        for step in 1..=26 {
+            scroll(cx, layered.into(), -10.);
+            scroll(cx, plain.into(), -10.);
+            let composited = with_window(cx, layered.into(), |window, _| hits(window));
+            let expected = with_window(cx, plain.into(), |window, _| hits(window));
+            hit.extend(expected.points.values().flatten().copied());
+            assert!(
+                expected.points.keys().all(|(_, y)| *y < 50),
+                "nothing is hit below the viewport"
+            );
+            assert_eq!(composited, expected, "after scrolling {} px", step * 10);
+        }
+        assert_eq!(hit.len(), 4, "every probe was hit: {hit:?}");
+        let stats = with_window(cx, layered.into(), |window, _| window.layout_stats());
+        assert!(
+            stats.layer_frames_composited >= 24 && stats.layers_demoted == 0,
+            "{} composited, {} repainted, {} demoted",
+            stats.layer_frames_composited,
+            stats.layer_frames_repainted,
+            stats.layers_demoted
+        );
+    }
+}

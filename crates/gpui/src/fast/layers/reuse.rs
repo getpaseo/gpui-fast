@@ -91,10 +91,13 @@ pub(crate) fn carry_prepaint_records(
     let start = window.prepaint_index();
     let next = &mut window.next_frame;
     let rendered = &mut window.rendered_frame;
-    next.hitboxes
-        .extend(LayerInput::hitboxes_at(hitboxes, delta, viewport));
-    next.hitbox_transforms
-        .extend(hitbox_transforms.iter().map(|(id, transform)| (*id, transform.clone())));
+    for (hitbox, placement) in LayerInput::hitboxes_at(hitboxes, hitbox_transforms, delta, viewport)
+    {
+        if let Some(placement) = placement {
+            next.hitbox_transforms.insert(hitbox.id, placement);
+        }
+        next.hitboxes.push(hitbox);
+    }
     // A scroll hides tooltips (spec §7, rule 5).
     let requests =
         &mut rendered.tooltip_requests[range.start.tooltips_index..range.end.tooltips_index];
@@ -183,9 +186,15 @@ pub(crate) fn carry_paint_records(
             [range.start.fast.window_control_hitboxes..range.end.fast.window_control_hitboxes]
             .iter()
             .map(|(area, hitbox)| {
-                let moved = LayerInput::hitboxes_at(std::slice::from_ref(hitbox), delta, viewport)
-                    .next()
-                    .expect("one hitbox");
+                // A window control is found by its hitbox's id, placed or not.
+                let (moved, _) = LayerInput::hitboxes_at(
+                    std::slice::from_ref(hitbox),
+                    &Default::default(),
+                    delta,
+                    viewport,
+                )
+                .next()
+                .expect("one hitbox");
                 (*area, moved)
             }),
     );

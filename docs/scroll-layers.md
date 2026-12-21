@@ -99,7 +99,8 @@ each frame it then takes one of three paths (`fast::layers::policy::decide`):
 
 - **Composite.** Only the scroll offset changed: no view in the content was
   notified or read anything that changed, and no hover changed. The content is
-  not prepainted or painted. Its hitboxes are carried over, translated. Its
+  not prepainted or painted. Its hitboxes are carried over, moved by the
+  scroll, and their transforms with them. Its
   listeners, cursor styles and dispatch subtree are carried over too
   (`fast::layers::reuse`). The tiles that cover the viewport go into the scene
   as polychrome sprites with reserved texture ids.
@@ -114,7 +115,9 @@ each frame it then takes one of three paths (`fast::layers::policy::decide`):
   happens when a layer cannot guarantee identical pixels or current window
   coordinates, for example:
   - the background under the viewport is not one opaque solid quad (a
-    list's rows are replayed over whatever is under them instead);
+    list's rows are replayed over whatever is under them instead), or a
+    colour filter around the container, which the tiles are drawn through,
+    would change its colour;
   - the content has deferred or anchored elements, a focused input, or
     surfaces, or something in it (an element, or a view drawn in it) asked
     for an animation frame this frame or the last;
@@ -197,6 +200,10 @@ same order as without a layer. A table in a rounded frame, whose corner
 notches are paths under the frame's border, composites with only the paths and
 the border drawn each frame. An overlay as large as the content does not give
 the layer up: a composited frame still skips rendering, layout and paint.
+
+A colour filter around the container colours the tiles and the overlay alike.
+It filters a tile's pixels after they are blended, so subpixel text under a
+filter that mixes channels can have other fringes than drawn without a layer.
 
 A transform in the overlay was computed where the content was painted, and is
 moved by the scroll since. That rounds differently in the last bits from

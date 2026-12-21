@@ -6,7 +6,7 @@
 //! covering the whole viewport (spec §5.2).
 
 use crate::{
-    Bounds, Hsla, Quad, Rgba, ScaledPixels, Scene,
+    Bounds, ColorFilter, Hsla, Quad, Rgba, ScaledPixels, Scene,
     color::BackgroundTag,
     fast::layers::scene::visible_bounds,
     scene::{DrawOrder, PaintOperation, Primitive},
@@ -25,7 +25,29 @@ pub(crate) fn bake(
     if !window_opaque {
         return None;
     }
-    bake_operations(&scene.paint_operations, viewport)
+    let quad = covering_quad(&scene.paint_operations, viewport)?;
+    let color: Rgba = quad.background.solid.into();
+    // The tiles are drawn through the colour filter in force, their clear
+    // colour with them.
+    let painted = scene.transforms.filter(quad.transform_index());
+    let drawn = scene.transforms.filter(scene.current_transform);
+    same_through(color, &painted, &drawn).then_some(color)
+}
+
+/// Whether `color` shows the same painted through `painted` as through
+/// `drawn`.
+fn same_through(color: Rgba, painted: &ColorFilter, drawn: &ColorFilter) -> bool {
+    let through = |filter: &ColorFilter| {
+        let channels = [color.r, color.g, color.b, color.a];
+        filter.rows.map(|row| {
+            let weighted: f32 = channels.iter().zip(row).map(|(c, weight)| c * weight).sum();
+            (weighted + row[4]).clamp(0., 1.)
+        })
+    };
+    through(painted)
+        .into_iter()
+        .zip(through(drawn))
+        .all(|(a, b)| (a - b).abs() < 0.5 / 255.)
 }
 
 /// Whether a window of this opacity may have its layers' backgrounds baked. An
@@ -36,11 +58,9 @@ pub(crate) fn window_allows_bake(window_opaque: bool) -> bool {
     window_opaque || cfg!(not(any(target_os = "macos", target_os = "ios")))
 }
 
-/// [`bake`] over `operations`, the ones painted under the viewport.
-pub(crate) fn bake_operations(
-    operations: &[PaintOperation],
-    viewport: Bounds<ScaledPixels>,
-) -> Option<Rgba> {
+/// The quad among `operations`, the ones painted under the viewport, whose
+/// colour is all they show there.
+fn covering_quad(operations: &[PaintOperation], viewport: Bounds<ScaledPixels>) -> Option<&Quad> {
     // The primitive drawn last over the viewport, and how many share its
     // draw order, whose drawing order among themselves is by kind.
     let mut top: Option<(DrawOrder, &Primitive)> = None;
@@ -69,7 +89,7 @@ pub(crate) fn bake_operations(
     if sharing_top != 1 || !covers(quad, viewport) {
         return None;
     }
-    Some(quad.background.solid.into())
+    Some(quad)
 }
 
 fn covers(quad: &Quad, viewport: Bounds<ScaledPixels>) -> bool {

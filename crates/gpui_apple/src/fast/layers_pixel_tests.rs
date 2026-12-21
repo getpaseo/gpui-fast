@@ -51,4 +51,7 @@ checks!(
     a_masked_group => MaskedGroup,
     a_path_in_a_rounded_clip => PathInRoundedClip,
     a_group_of_turned_content_in_a_rounded_clip => NestedInRoundedClip,
+    a_filtered_scroll_box => FilteredBox,
+    a_filtered_scroll_box_with_a_group => FilteredBoxWithGroup,
+    a_dimmed_scroll_box => DimmedBox,
 );
