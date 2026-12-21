@@ -32,6 +32,11 @@ pub enum Subject {
     /// Two overlapping squares faded together, not one by one.
     FadedGroup,
     BlendedGroup,
+    BlurredGroup,
+    /// Two squares casting one shadow.
+    ShadowedGroup,
+    /// Two squares shown only where a rounded square is painted over them.
+    MaskedGroup,
     /// A path inside a box that clips to its rounded corners.
     PathInRoundedClip,
     /// A translucent group holding a turned square, inside a rounded clip.
@@ -59,6 +64,9 @@ impl Subject {
             Subject::Filtered
             | Subject::FadedGroup
             | Subject::BlendedGroup
+            | Subject::BlurredGroup
+            | Subject::ShadowedGroup
+            | Subject::MaskedGroup
             | Subject::PathInRoundedClip => 0,
         }
     }
@@ -212,6 +220,9 @@ fn subject(subject: Subject) -> AnyElement {
         Subject::Filtered => wrapped(Effect::Filtered, card()),
         Subject::FadedGroup => wrapped(Effect::Faded, overlapping_squares()),
         Subject::BlendedGroup => wrapped(Effect::Multiplied, overlapping_squares()),
+        Subject::BlurredGroup => wrapped(Effect::Blurred, overlapping_squares()),
+        Subject::ShadowedGroup => wrapped(Effect::Shadowed, overlapping_squares()),
+        Subject::MaskedGroup => wrapped(Effect::Masked, overlapping_squares()),
         Subject::PathInRoundedClip => rounded_box(triangle()),
         Subject::NestedInRoundedClip => rounded_box(wrapped(
             Effect::Faded,
@@ -232,6 +243,9 @@ enum Effect {
     Filtered,
     Faded,
     Multiplied,
+    Blurred,
+    Shadowed,
+    Masked,
 }
 
 /// Paints its child under an effect, a transform being about its middle.
@@ -301,7 +315,7 @@ impl Element for Wrapped {
         cx: &mut App,
     ) {
         let child = &mut self.child;
-        let paint = |window: &mut Window| child.paint(window, cx);
+        let mut paint = |window: &mut Window| child.paint(window, cx);
         match self.effect {
             Effect::Turned => window.with_transformation_about(
                 bounds.center(),
@@ -328,6 +342,33 @@ impl Element for Wrapped {
             Effect::Multiplied => {
                 window.with_blended_group(1., GroupEffect::None, BlendMode::Multiply, paint)
             }
+            Effect::Blurred => window.with_group_effect(1., GroupEffect::Blur { sigma: 4. }, paint),
+            Effect::Shadowed => window.with_group_effect(
+                1.,
+                GroupEffect::DropShadow {
+                    dx: 6.,
+                    dy: 8.,
+                    sigma: 3.,
+                    color: [0., 0., 0., 0.5],
+                },
+                paint,
+            ),
+            Effect::Masked => window.with_group_effect(1., GroupEffect::Isolate, |window| {
+                paint(window);
+                window.with_blended_group(
+                    1.,
+                    GroupEffect::None,
+                    BlendMode::DestinationIn,
+                    |window| {
+                        window.cover_effect_group(bounds);
+                        let shown = Bounds::new(
+                            bounds.origin + point(px(45.), px(8.)),
+                            size(px(60.), px(50.)),
+                        );
+                        window.paint_quad(fill(shown, rgb(0x000000)).corner_radii(px(18.)));
+                    },
+                );
+            }),
         }
     }
 }

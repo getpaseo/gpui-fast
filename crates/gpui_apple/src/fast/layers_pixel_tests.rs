@@ -46,6 +46,9 @@ checks!(
     filtered_content => Filtered,
     a_faded_group => FadedGroup,
     a_blended_group => BlendedGroup,
+    a_blurred_group => BlurredGroup,
+    a_shadowed_group => ShadowedGroup,
+    a_masked_group => MaskedGroup,
     a_path_in_a_rounded_clip => PathInRoundedClip,
     a_group_of_turned_content_in_a_rounded_clip => NestedInRoundedClip,
 );
