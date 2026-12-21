@@ -116,11 +116,10 @@ fn moved_row(matrix: TransformationMatrix) -> Scene {
 
 #[test]
 fn layer_content_moved_by_a_translation_lands_where_it_moves_to() {
-    let (content, tileable) = crate::fast::layers::paint::translated_scene(
+    let content = crate::fast::layers::paint::translated_scene(
         &moved_row(moved_by(0., 1000.)),
         point(ScaledPixels(0.), ScaledPixels(-100.)),
     );
-    assert!(tileable);
     let row = content
         .quads
         .iter()
@@ -139,17 +138,22 @@ fn layer_content_moved_by_a_translation_lands_where_it_moves_to() {
 }
 
 #[test]
-fn layer_content_under_a_scale_keeps_it_and_cannot_be_tiled() {
-    let (content, tileable) = crate::fast::layers::paint::translated_scene(
+fn layer_content_under_a_scale_keeps_it_and_is_drawn_over_the_tiles() {
+    let content = crate::fast::layers::paint::translated_scene(
         &moved_row(TransformationMatrix {
             rotation_scale: [[2., 0.], [0., 2.]],
             translation: [0., 1000.],
         }),
         point(ScaledPixels(0.), ScaledPixels(-100.)),
     );
-    assert!(!tileable);
     let row = &content.quads[0];
     let matrix = content.transforms.get(row.transform_index());
     assert_eq!(matrix.rotation_scale, [[2., 0.], [0., 2.]]);
-    assert_eq!(matrix.translation, [0., 900.]);
+    // The content moves as a whole, so the scale's origin moves with it: the
+    // quad by the delta, and the translation by what the scale adds to it.
+    assert_eq!(row.bounds.origin.y, ScaledPixels(-100.));
+    assert_eq!(matrix.translation, [0., 1100.]);
+    let (tiles, overlay) = crate::fast::layers::overlay::lift(content);
+    assert!(tiles.quads.is_empty());
+    assert_eq!(overlay.primitives().count(), 2);
 }

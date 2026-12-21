@@ -8,7 +8,6 @@ use crate::{
         dependencies::RenderDependencies,
         layers::{reuse::KeptLayout, scene::LayerContent},
     },
-    scene::Primitive,
 };
 use collections::FxHashMap;
 use std::{ops::Range, rc::Rc};
@@ -53,15 +52,10 @@ pub(crate) struct LayerRecord {
     /// The views drawn inside the content, which render before it is
     /// recorded.
     pub(crate) views: Rc<[EntityId]>,
-    /// Whether the content's overlay cannot be drawn over its tiles: a
-    /// list row drew over the overlay of a row before it. Such content is
-    /// drawn into the frame instead.
-    pub(crate) has_paths: bool,
-    /// The paths the content painted, and what it drew over them, in
-    /// content space, in drawing order: left out of `content`, and drawn
-    /// into the frame over the layer's tiles wherever it is composited
-    /// (`fast::layers::overlay`).
-    pub(crate) overlay: Rc<[Primitive]>,
+    /// What the content painted that tiles cannot hold, and what it drew
+    /// over that: left out of `content`, and drawn into the frame over the
+    /// layer's tiles wherever it is composited (`fast::layers::overlay`).
+    pub(crate) overlay: Rc<crate::fast::layers::overlay::Overlay>,
     /// How the views drawn inside the content were laid out when it was
     /// painted, by the views' ids: a frame that composites the layer lays
     /// them out again from these instead of rendering them (spec §6.3).

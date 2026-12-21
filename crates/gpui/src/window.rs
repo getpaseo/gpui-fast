@@ -4795,7 +4795,7 @@ impl Window {
     /// Paints what `f` does into a texture of its own and composites it with
     /// `opacity`, so overlapping content inside is blended as one image rather
     /// than each shape on its own. Scroll layers do not engage inside a group,
-    /// and a group inside a scroll layer's content is painted without one.
+    /// and a group inside a scrolling list's layer is painted without one.
     pub fn with_effect_group<R>(&mut self, opacity: f32, f: impl FnOnce(&mut Self) -> R) -> R {
         self.with_group_effect(opacity, GroupEffect::None, f)
     }
@@ -4820,16 +4820,16 @@ impl Window {
         result
     }
 
-    /// Whether effect groups are drawn here; inside a scroll layer's content
+    /// Whether effect groups are drawn here; inside a scrolling list's layer
     /// they are not.
     pub fn paints_effect_groups(&self) -> bool {
-        self.fast_layers.painting.is_none()
+        crate::fast::layers::overlay::paints_groups(self)
     }
 
     /// Counts `bounds` as painted by the effect group in progress, so a
     /// [`BlendMode::DestinationIn`] group masks all of them.
     pub fn cover_effect_group(&mut self, bounds: Bounds<Pixels>) {
-        if self.fast_layers.painting.is_some() {
+        if !self.paints_effect_groups() {
             return;
         }
         let scale = self.scale_factor;
@@ -4858,9 +4858,8 @@ impl Window {
         if opacity >= 1.0 && effect == GroupEffect::None && blend == BlendMode::Normal {
             return f(self);
         }
-        if self.fast_layers.painting.is_some() {
-            // Inside a scroll layer's content there are no groups: a shape
-            // is faded on its own.
+        if !self.paints_effect_groups() {
+            // Where there are no groups a shape is faded on its own.
             return self.with_element_opacity((opacity < 1.0).then_some(opacity.max(0.0)), f);
         }
         let scope =
@@ -4876,6 +4875,7 @@ impl Window {
                 ScaledPixels(self.viewport_size.height.0 * scale),
             ),
         );
+        let window = crate::fast::layers::overlay::group_clip(self, window);
         self.next_frame.scene.end_effect_group(scope, window);
         result
     }

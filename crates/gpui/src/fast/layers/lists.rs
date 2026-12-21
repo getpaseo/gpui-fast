@@ -3056,8 +3056,7 @@ pub(crate) fn end_paint_rows(window: &mut Window, cx: &mut App, id: Option<&Glob
         hovers: Rc::from([]),
         dependencies,
         views,
-        has_paths: false,
-        overlay: Rc::from([]),
+        overlay: Rc::default(),
         view_layouts: Rc::default(),
         a11y: None,
     });

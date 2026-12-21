@@ -26,6 +26,8 @@ pub(crate) mod instance_buffers;
 #[path = "../../../gpui/src/fast/layer_budget.rs"]
 pub(crate) mod layer_budget;
 pub(crate) mod layers;
+#[cfg(test)]
+mod layers_pixel_tests;
 pub(crate) mod path_textures;
 pub(crate) mod paths;
 pub(crate) mod rounded_clip;

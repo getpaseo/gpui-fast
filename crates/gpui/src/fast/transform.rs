@@ -10,7 +10,7 @@
 //! A layer is ordered by where it lands on screen, as its primitives are; one
 //! copied from another scene keeps the transforms its primitives had there.
 
-use crate::fast::layers::scene::move_primitive;
+use crate::fast::layers::scene::{move_primitive, translate_primitive};
 use crate::{
     Bounds, ClipMask, ColorFilter, Corners, PaintOperation, Path, Pixels, Point, Primitive,
     ScaledPixels, Scene, TransformIndex, TransformTable, TransformationMatrix, Window, point, px,
@@ -76,6 +76,42 @@ pub(crate) struct TransformEntry {
 pub(crate) type EntryKey = [u32; 39];
 
 impl TransformEntry {
+    fn identity() -> Self {
+        Self {
+            matrix: TransformationMatrix::unit(),
+            filter: ColorFilter::IDENTITY,
+            group: 0,
+            screen_clip: None,
+        }
+    }
+
+    /// What the entry moves content by, if moving it is all it does: no
+    /// scale, rotation, colour filter, effect group or screen clip.
+    fn translation(&self) -> Option<Point<ScaledPixels>> {
+        (self.matrix.rotation_scale == [[1., 0.], [0., 1.]]
+            && self.filter.is_identity()
+            && self.group == 0
+            && self.screen_clip.is_none())
+        .then(|| {
+            point(
+                ScaledPixels(self.matrix.translation[0]),
+                ScaledPixels(self.matrix.translation[1]),
+            )
+        })
+    }
+
+    /// The entry drawing content moved by `delta` as this one draws it where
+    /// it is, the content's own coordinates having moved by `delta` too, as
+    /// painting it `delta` away would give: a rotation or scale about a point
+    /// of the content stays about that point.
+    fn moved(mut self, delta: Point<ScaledPixels>) -> Self {
+        let [[a, b], [c, d]] = self.matrix.rotation_scale;
+        self.matrix.translation[0] += delta.x.0 - (a * delta.x.0 + b * delta.y.0);
+        self.matrix.translation[1] += delta.y.0 - (c * delta.x.0 + d * delta.y.0);
+        self.screen_clip = self.screen_clip.map(|clip| clip.translate(delta));
+        self
+    }
+
     fn key(&self) -> EntryKey {
         let mut key = [0u32; 39];
         key[..6].copy_from_slice(&self.matrix.bits());
@@ -191,6 +227,68 @@ impl ScreenMove {
         }
         move_primitive(primitive, self.delta);
     }
+}
+
+/// `primitive`, drawn under an entry of `table`, and that entry, both moved by
+/// `delta` on screen. A translation is taken into the primitive, leaving it
+/// under the identity.
+pub(crate) fn move_with_transform(
+    table: &TransformTable,
+    primitive: &Primitive,
+    delta: Point<ScaledPixels>,
+) -> (Primitive, TransformEntry) {
+    let mut entry = table.entry(primitive.transform_index());
+    // A path is transformed when it is painted, and carries only its group.
+    if let Primitive::Path(path) = primitive {
+        entry.group = path.group;
+    }
+    match entry.translation() {
+        Some(own) => (
+            translate_primitive(primitive, delta + own),
+            TransformEntry::identity(),
+        ),
+        None => (translate_primitive(primitive, delta), entry.moved(delta)),
+    }
+}
+
+/// Pushes the layer `bounds` with its content moved by `delta` on screen,
+/// where `rest` follows its start and `table` holds the transforms of `rest`.
+/// `within` cuts where the layer lands to what shows.
+pub(crate) fn push_moved_layer(
+    scene: &mut Scene,
+    bounds: Bounds<ScaledPixels>,
+    rest: &[PaintOperation],
+    table: &TransformTable,
+    delta: Point<ScaledPixels>,
+    within: Option<Bounds<ScaledPixels>>,
+) {
+    let cut =
+        |bounds: Bounds<ScaledPixels>| within.map_or(bounds, |within| bounds.intersect(&within));
+    let entry = first_transform_in_layer(rest).map(|index| table.entry(index));
+    let own = entry.map_or_else(|| Some(Point::default()), |entry| entry.translation());
+    let mut moved = bounds;
+    moved.origin = moved.origin + delta + own.unwrap_or_default();
+    match (entry, own) {
+        // Under any other transform the layer stays in its own space.
+        (Some(entry), None) => {
+            let landing = entry.moved(delta).matrix.transform_bounds(&moved);
+            push_layer_landing(scene, moved, cut(landing));
+        }
+        _ => push_layer_landing(scene, cut(moved), cut(moved)),
+    }
+}
+
+/// Pushes the layer `bounds`, ordered by where it lands on screen.
+fn push_layer_landing(
+    scene: &mut Scene,
+    bounds: Bounds<ScaledPixels>,
+    landing: Bounds<ScaledPixels>,
+) {
+    let order = scene.primitive_bounds.insert(landing);
+    scene.layer_stack.push(order);
+    scene
+        .paint_operations
+        .push(PaintOperation::StartLayer(bounds));
 }
 
 /// The clip on screen in force where `window` is drawing.
@@ -368,7 +466,7 @@ fn push_screen_clip(window: &mut Window) {
 
 /// `mask` mapped by `matrix`. Exact for translation and scale; under a rotation
 /// the mask is the box around the mapped one and loses its rounded corners.
-fn map_content_mask(
+pub(crate) fn map_content_mask(
     mask: &ClipMask<Pixels>,
     matrix: &TransformationMatrix,
 ) -> ClipMask<Pixels> {
@@ -435,11 +533,7 @@ pub(crate) fn push_rebuilt_layer(
         .map_or(bounds, |transform| {
             transforms.get(transform).transform_bounds(&bounds)
         });
-    let order = scene.primitive_bounds.insert(screen_bounds);
-    scene.layer_stack.push(order);
-    scene
-        .paint_operations
-        .push(PaintOperation::StartLayer(bounds));
+    push_layer_landing(scene, bounds, screen_bounds);
 }
 
 /// The transform of the first primitive in the layer `operations` begin inside
