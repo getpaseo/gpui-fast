@@ -10,6 +10,7 @@
 pub(crate) mod composition;
 pub(crate) mod driver_frames;
 pub(crate) mod frame_constraint;
+pub(crate) mod frame_rate;
 pub(crate) mod scale_override;
 pub(crate) mod scroll_input;
 pub(crate) mod scroll_resample;
