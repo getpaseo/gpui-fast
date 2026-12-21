@@ -17,21 +17,14 @@ const WINDOW: usize = 32;
 pub(crate) const REPAINT_COST: f32 = 2.;
 // Leave room for hashing, carrying records and rasterizing/compositing tiles.
 const FRAME_OVERHEAD: f32 = 0.25;
-// A changed frame rebuilding more than two viewports creates a latency
-// spike even when sparse updates make its average work look cheap. A
-// refresh paints content afresh, its work counted at [`REPAINT_COST`].
-const MAX_REFRESH_WORK: f32 = 2. * REPAINT_COST;
 // A layer whose last this many drawn frames cost more than drawing directly would
 // have, their upkeep included, half of them or more each costing more, is
 // dropped without waiting for the whole window: a scroll too fast for its
 // overscan, or content refreshed on every other frame, does not pay for it,
 // and every frame it is kept costs more than drawing without it. One broad
-// refresh among cheap frames does not trip it.
+// refresh among cheap frames does not trip it, nor do two: what is left to
+// catch a refresh that recurs more sparsely is the average over the window.
 const RECENT: usize = 6;
-// Two such refreshes this many frames apart or closer make the spikes
-// recurring; further apart, the frames composited between them save far
-// more than the spikes cost, as a transcript notified now and then does.
-const REFRESH_SPIKE_FRAMES: u64 = 120;
 
 pub(crate) struct WorkBudget {
     samples: [f32; WINDOW],
@@ -39,9 +32,6 @@ pub(crate) struct WorkBudget {
     next: usize,
     len: usize,
     frame: Option<u64>,
-    /// The frames of the last two refreshes that rebuilt more than
-    /// [`MAX_REFRESH_WORK`], the latest first.
-    expensive_refreshes: [Option<u64>; 2],
 }
 
 impl Default for WorkBudget {
@@ -52,18 +42,11 @@ impl Default for WorkBudget {
             next: 0,
             len: 0,
             frame: None,
-            expensive_refreshes: [None; 2],
         }
     }
 }
 
 impl WorkBudget {
-    pub(crate) fn note_refresh(&mut self, frame: u64, work: f32) {
-        if work > MAX_REFRESH_WORK && self.expensive_refreshes[0] != Some(frame) {
-            self.expensive_refreshes = [Some(frame), self.expensive_refreshes[0]];
-        }
-    }
-
     pub(crate) fn note(&mut self, frame: u64, work: f32) {
         let work = work.clamp(0., WINDOW as f32 * 2.);
         match self.frame {
@@ -88,11 +71,7 @@ impl WorkBudget {
     }
 
     pub(crate) fn over_budget(&self) -> bool {
-        let spikes = match self.expensive_refreshes {
-            [Some(latest), Some(earlier)] => latest - earlier <= REFRESH_SPIKE_FRAMES,
-            _ => false,
-        };
-        spikes || (self.len == WINDOW && self.total >= WINDOW as f32) || self.recent_over()
+        (self.len == WINDOW && self.total >= WINDOW as f32) || self.recent_over()
     }
 
     /// Whether the last [`RECENT`] frames cost more than drawing directly
@@ -144,34 +123,27 @@ mod tests {
     }
 
     #[test]
-    fn a_sparse_broad_refresh_is_rejected_without_waiting_for_the_average() {
-        let mut budget = WorkBudget::default();
-        budget.note(0, 5.);
-        budget.note(1, 0.);
-        budget.note_refresh(1, 5.);
-        budget.note_refresh(1, 5.);
-        assert!(
-            !budget.over_budget(),
-            "one refresh, even if input rebuilds it twice"
-        );
-        budget.note_refresh(17, 5.);
-        assert!(budget.over_budget());
+    fn two_broad_refreshes_among_composited_frames_keep_the_layer() {
+        for gap in [1, 52] {
+            let mut budget = WorkBudget::default();
+            budget.note(0, 5.);
+            for frame in 1..=100 {
+                let refresh = frame == 3 || frame == 3 + gap;
+                let work = if refresh { 10. } else { 0. };
+                budget.note(frame, work);
+                assert!(!budget.over_budget(), "gap {gap}, frame {frame}");
+            }
+        }
     }
 
     #[test]
-    fn broad_refreshes_far_apart_keep_the_layer() {
+    fn broad_refreshes_recurring_every_few_frames_exhaust_the_budget() {
         let mut budget = WorkBudget::default();
         budget.note(0, 5.);
-        for frame in 1..=1000 {
-            let refresh = frame % 200 == 0;
-            let work = if refresh { 5. } else { 0. };
-            budget.note(frame, work);
-            budget.note_refresh(frame, work);
-            assert!(!budget.over_budget(), "frame {frame}");
+        for frame in 1..=32 {
+            budget.note(frame, if frame % 8 == 0 { 10. } else { 0. });
         }
-        budget.note(1001, 0.);
-        budget.note_refresh(1100, 5.);
-        assert!(budget.over_budget(), "two within the spike window");
+        assert!(budget.over_budget());
     }
 
     #[test]
@@ -181,7 +153,6 @@ mod tests {
         for frame in 1..=32 {
             let work = if frame % 8 == 0 { 1.5 } else { 0. };
             budget.note(frame, work);
-            budget.note_refresh(frame, work);
         }
         assert!(!budget.over_budget());
     }

@@ -161,30 +161,30 @@ those visible in the viewport. Scroll extensions, hover changes and input
 rebuilds count too. Painting content afresh costs about twice what drawing it
 directly does (its tiles are hashed and its records rebuilt besides), and a
 repaint's work is counted at `REPAINT_COST` times. The initial cache build is
-excluded, and a quarter of each frame's budget is reserved for cache
-bookkeeping and tile rendering. A layer whose estimated work reaches direct
-drawing's budget falls back even if updates occur on fewer than half the
-frames, and one whose last six frames cost more than drawing directly, their upkeep
-included, half of them each costing more, falls back at once, without waiting
-for the 32-frame average. Two content refreshes that each rebuild more than two
-visible regions within 120 frames of each other also trigger fallback: broad
-updates must not keep causing latency spikes. Refreshes further apart than
-that are paid back by the frames composited between them. One isolated update
-and the initial cache build are not enough to trigger either guard.
+excluded, and so is a repaint on a frame that did not scroll, as for the hover
+a scroll leaves behind when it stops. A quarter of each frame's budget is
+reserved for cache bookkeeping and tile rendering. A layer whose estimated work
+reaches direct drawing's budget falls back even if updates occur on fewer than
+half the frames, and one whose last six frames cost more than drawing directly,
+their upkeep included, half of them each costing more, falls back at once,
+without waiting for the 32-frame average. One or two broad refreshes among
+composited frames, as a row unhovered when a scroll starts, keep the layer: the
+frames between pay for them, though each is a longer frame. The initial cache
+build alone is not enough to trigger either guard.
 
 A list's layer is not demoted: replayed, painting its rows afresh costs what
 drawing them without it does, and every frame between two changes is
 composited for the cost of replaying the rows shown.
 
 Demotion releases cached rows and resets the fixed-size work history. The
-first cooldown requires 60 stable frames; repeated demotions double that wait,
-up to 1920 frames, so periodic refreshes do not keep rebuilding and discarding
-the cache. An update during cooldown asks for 60 more stable frames from it,
-so a view notified every few seconds gets its layer back between
-notifications. A repaint for a change that left every row it painted as the
-layer held it does not count as a changed frame. After 1920 quiet frames the
-backoff resets. This is a work estimate, not a measurement of GPU
-time, and does not depend on the monitor's refresh rate.
+first cooldown is 60 frames; repeated demotions double it, up to 1920 frames,
+so periodic refreshes do not keep rebuilding and discarding the cache. Content
+still changing under a scroll, on every frame or every other one, starts the
+wait over. Sparser changes, and changes with no scroll, let it run out, so a
+view notified now and then gets its layer back. A repaint for a change that
+left every row it painted as the layer held it does not count as a changed
+frame. After 1920 quiet frames the backoff resets. This is a work estimate, not
+a measurement of GPU time, and does not depend on the monitor's refresh rate.
 
 Some content is never rasterized into tiles. Path shaders antialias with
 screen-space derivatives (`dpdx`/`dfdx`/`ddx`), taken within the 2×2 pixel

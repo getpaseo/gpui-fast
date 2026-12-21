@@ -2430,9 +2430,7 @@ mod decisions {
             })),
             Some(Decision::Repaint)
         );
-        // Repeated broad repaints now fall back rather than keeping the
-        // expensive overscan alive.
-        assert_eq!(scroll(cx, window, -20.), Some(Decision::Bypass));
+        assert_eq!(scroll(cx, window, -20.), Some(Decision::Composite));
     }
 
     #[crate::test]
@@ -2485,9 +2483,7 @@ mod decisions {
             })
         });
         assert_eq!(decision(cx, window), Some(Decision::Repaint));
-        // Repeated broad repaints now fall back rather than keeping the
-        // expensive overscan alive.
-        assert_eq!(scroll(cx, window, -20.), Some(Decision::Bypass));
+        assert_eq!(scroll(cx, window, -20.), Some(Decision::Composite));
     }
 
     #[crate::test]
@@ -2745,14 +2741,14 @@ mod decisions {
 /// Tests of which scroll containers get a layer and for how long (M4).
 mod policies {
     use super::decisions::{
-        LayerPage, decision, frame_after, page, promote, scroll, scroll_and, scroller_id,
+        LayerPage, Rows, decision, frame_after, page, promote, scroll, scroll_and, scroller_id,
     };
     use super::invalidation::{draw, with_window};
     use crate::fast::layers::policy::Decision;
     use crate::{
-        AnyElement, AnyWindowHandle, GlobalElementId, InteractiveElement as _, IntoElement,
-        ParentElement as _, Path, Styled as _, TestAppContext, WindowHandle, anchored, canvas,
-        deferred, div, point, px, size,
+        AnyElement, AnyWindowHandle, App, Entity, GlobalElementId, InteractiveElement as _,
+        IntoElement, ParentElement as _, Path, Styled as _, TestAppContext, WindowHandle, anchored,
+        canvas, deferred, div, point, px, size,
     };
     use std::rc::Rc;
 
@@ -3199,6 +3195,212 @@ mod policies {
             60
         );
         assert_eq!(layers_demoted(cx, window), 7);
+    }
+
+    fn rows_of(cx: &mut TestAppContext, handle: WindowHandle<LayerPage>) -> Entity<Rows> {
+        handle
+            .read_with(cx, |page, _| page.rows.clone().unwrap())
+            .unwrap()
+    }
+
+    /// Changes what the rows render, as a hover leaving or entering one does.
+    fn retint(rows: &Entity<Rows>, cx: &mut App) {
+        rows.update(cx, |rows, cx| {
+            rows.tint += 1;
+            cx.notify();
+        })
+    }
+
+    /// Changes the rows in a frame that does not scroll.
+    fn retint_idle(cx: &mut TestAppContext, window: AnyWindowHandle, rows: &Entity<Rows>) {
+        frame_after(cx, window, |cx| cx.update(|cx| retint(rows, cx)));
+    }
+
+    /// A small scroll, back and forth so it never reaches an end.
+    fn jiggle(frame: usize) -> f32 {
+        if frame.is_multiple_of(2) { -5. } else { 5. }
+    }
+
+    /// Scrolls `frames` frames, each of which only composites the layer.
+    fn composite(cx: &mut TestAppContext, window: AnyWindowHandle, frames: usize) {
+        for frame in 0..frames {
+            assert_eq!(
+                scroll(cx, window, jiggle(frame)),
+                Some(Decision::Composite),
+                "frame {frame}"
+            );
+        }
+    }
+
+    /// Changes the content on every scrolled frame until the layer is demoted.
+    fn churn_until_demoted(cx: &mut TestAppContext, window: AnyWindowHandle, rows: &Entity<Rows>) {
+        for frame in 0..16 {
+            let rows = rows.clone();
+            if scroll_and(cx, window, jiggle(frame), move |cx| retint(&rows, cx))
+                == Some(Decision::Bypass)
+            {
+                break;
+            }
+        }
+        assert_eq!(layers_demoted(cx, window), 1);
+        assert!(!has_record(cx, window));
+    }
+
+    #[crate::test]
+    fn a_repaint_as_a_scroll_starts_and_another_after_it_stops_keep_the_layer(
+        cx: &mut TestAppContext,
+    ) {
+        if !crate::fast::layers::COMPILED {
+            return;
+        }
+        let handle = page(cx, true);
+        let window = handle.into();
+        let rows = rows_of(cx, handle);
+        promote(cx, window);
+        let change = rows.clone();
+        assert_eq!(
+            scroll_and(cx, window, -5., move |cx| retint(&change, cx)),
+            Some(Decision::Repaint)
+        );
+        composite(cx, window, 46);
+        retint_idle(cx, window, &rows);
+        assert_eq!(decision(cx, window), Some(Decision::Repaint));
+        // The next gesture.
+        composite(cx, window, 8);
+        assert_eq!(layers_demoted(cx, window), 0);
+    }
+
+    #[crate::test]
+    fn two_adjacent_repaints_as_a_scroll_starts_keep_the_layer(cx: &mut TestAppContext) {
+        if !crate::fast::layers::COMPILED {
+            return;
+        }
+        let handle = page(cx, true);
+        let window = handle.into();
+        let rows = rows_of(cx, handle);
+        promote(cx, window);
+        for frame in 0..2 {
+            let rows = rows.clone();
+            assert_eq!(
+                scroll_and(cx, window, jiggle(frame), move |cx| retint(&rows, cx)),
+                Some(Decision::Repaint)
+            );
+        }
+        composite(cx, window, 40);
+        assert_eq!(layers_demoted(cx, window), 0);
+    }
+
+    /// Short gestures, each with a repaint as it starts and one after it
+    /// stops: only the repaints of scrolled frames count against the layer.
+    #[crate::test]
+    fn repaints_after_a_scroll_stops_are_not_held_against_the_layer(cx: &mut TestAppContext) {
+        if !crate::fast::layers::COMPILED {
+            return;
+        }
+        let handle = page(cx, true);
+        let window = handle.into();
+        let rows = rows_of(cx, handle);
+        // Deep enough for a repaint to paint its overscan on both sides.
+        frame_after(cx, window, |cx| {
+            handle
+                .update(cx, |page, _, cx| {
+                    page.handle.set_offset(point(px(0.), px(-300.)));
+                    cx.notify();
+                })
+                .unwrap();
+        });
+        draw(cx, window);
+        promote(cx, window);
+        for _ in 0..4 {
+            let change = rows.clone();
+            assert_eq!(
+                scroll_and(cx, window, -5., move |cx| retint(&change, cx)),
+                Some(Decision::Repaint)
+            );
+            composite(cx, window, 20);
+            retint_idle(cx, window, &rows);
+            assert_eq!(decision(cx, window), Some(Decision::Repaint));
+        }
+        assert_eq!(layers_demoted(cx, window), 0);
+    }
+
+    #[crate::test]
+    fn sparse_idle_changes_do_not_keep_a_demoted_container_off_its_layer(cx: &mut TestAppContext) {
+        if !crate::fast::layers::COMPILED {
+            return;
+        }
+        let handle = page(cx, true);
+        let window = handle.into();
+        let rows = rows_of(cx, handle);
+        promote(cx, window);
+        churn_until_demoted(cx, window, &rows);
+        // The view holding the container is notified more often than the
+        // stability wait, past the cooldown.
+        for frame in 0..120 {
+            if frame % 30 == 0 {
+                frame_after(cx, window, |cx| {
+                    handle.update(cx, |_, _, cx| cx.notify()).unwrap();
+                });
+            } else {
+                draw(cx, window);
+            }
+        }
+        assert_eq!(scroll(cx, window, -5.), Some(Decision::Bypass));
+        assert_eq!(scroll(cx, window, 5.), Some(Decision::Repaint));
+        assert_eq!(scroll(cx, window, -5.), Some(Decision::Composite));
+    }
+
+    #[crate::test]
+    fn sparse_changes_while_scrolling_do_not_keep_a_demoted_container_off_its_layer(
+        cx: &mut TestAppContext,
+    ) {
+        if !crate::fast::layers::COMPILED {
+            return;
+        }
+        let handle = page(cx, true);
+        let window = handle.into();
+        let rows = rows_of(cx, handle);
+        promote(cx, window);
+        churn_until_demoted(cx, window, &rows);
+        for frame in 0..120 {
+            let rows = rows.clone();
+            scroll_and(cx, window, jiggle(frame), move |cx| {
+                if frame % 30 == 0 {
+                    retint(&rows, cx);
+                }
+            });
+        }
+        assert!(has_record(cx, window));
+        assert_eq!(layers_demoted(cx, window), 1);
+    }
+
+    #[crate::test]
+    fn content_still_changing_under_a_scroll_keeps_a_demoted_container_waiting(
+        cx: &mut TestAppContext,
+    ) {
+        if !crate::fast::layers::COMPILED {
+            return;
+        }
+        for every in [1, 2] {
+            let handle = page(cx, true);
+            let window = handle.into();
+            let rows = rows_of(cx, handle);
+            promote(cx, window);
+            churn_until_demoted(cx, window, &rows);
+            for frame in 0..200 {
+                let rows = rows.clone();
+                assert_eq!(
+                    scroll_and(cx, window, jiggle(frame), move |cx| {
+                        if frame % every == 0 {
+                            retint(&rows, cx);
+                        }
+                    }),
+                    Some(Decision::Bypass),
+                    "every {every}, frame {frame}"
+                );
+            }
+            assert_eq!(layers_demoted(cx, window), 1);
+        }
     }
 
     #[crate::test]
@@ -3722,9 +3924,7 @@ mod input {
         // Outside the viewport, a move after a scroll does not rebuild. (The
         // first scroll moves the pointer off the rows, a hover change.)
         scroll(cx, window, -20.);
-        // Repeated broad repaints now fall back rather than keeping the
-        // expensive overscan alive.
-        assert_eq!(scroll(cx, window, -20.), Some(Decision::Bypass));
+        assert_eq!(scroll(cx, window, -20.), Some(Decision::Composite));
         dispatch(cx, window, [mouse_move(point(px(300.), px(300.)), false)]);
         assert_eq!(rebuilds(cx, window), 1);
     }

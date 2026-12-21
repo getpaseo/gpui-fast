@@ -6,10 +6,9 @@
 //! that never scrolls never pays for one); from then on the layer is
 //! composited on frames that only scrolled it and painted again on the
 //! others. A layer is demoted — dropped, the container kept on today's path
-//! until its content has been stable for a while — when its content keeps
-//! changing, when a list row draws over the paths of a row before it (see
-//! [`crate::fast::layers::overlay`]), or when its visible tiles alone
-//! exceed the budget. Content holding what a layer cannot composite otherwise
+//! for a while — when its content keeps changing, when a list row draws over
+//! the paths of a row before it (see [`crate::fast::layers::overlay`]), or
+//! when its visible tiles alone exceed the budget. Content holding what a layer cannot composite otherwise
 //! (spec §6.5) keeps the container on today's path only while it does: the
 //! layer is dropped and painted again a few frames later, to see whether it
 //! still does. Layers are dropped when the window is resized or rescaled,
@@ -41,9 +40,13 @@ const PROMOTE_AFTER_SCROLLED_FRAMES: u8 = 2;
 /// A layer whose content changed on at least this many of the last 16
 /// frames is demoted. Include the halfway boundary at 120 Hz.
 const DEMOTE_AFTER_CHANGED_FRAMES: u32 = 8;
-/// How many frames a demoted container's content must be stable for before
-/// it may get a layer again.
+/// How many frames a demoted container waits before it may get a layer
+/// again, the first time.
 const REPROMOTE_AFTER_STABLE_FRAMES: u64 = 60;
+/// A scrolled frame changing a demoted container's content this soon after
+/// the last change starts the wait over: the content is still changing under
+/// the scroll, on every frame or every other one.
+const STILL_CHANGING_FRAMES: u64 = 2;
 /// Repeatedly unprofitable caches wait longer, up to this many doublings.
 const MAX_COOLDOWN_DOUBLINGS: u8 = 5;
 /// How many frames a container whose content held what a layer cannot
@@ -232,11 +235,14 @@ pub(crate) fn decide(
     let mut demoted_until = if replayed { None } else { policy.demoted_until };
     let changed_while_demoted =
         demoted_until.is_some() && invalidate::changed_without_layer(window, cx, id);
-    if changed_while_demoted {
-        // The cooldown runs from the demotion; a change while it runs only
-        // asks the content to stay as it is a while before the layer is
-        // tried again, so that one changed now and then, as a view notified
-        // every few seconds, is not kept off its layer for good.
+    // Changes further apart, or with no scroll, let the wait run out: one
+    // that started over at each would keep a view notified now and then off
+    // its layer for good. Trying again too soon is bounded by the cooldown,
+    // which doubles at each demotion.
+    if changed_while_demoted
+        && scrolled
+        && frame.saturating_sub(policy.last_content_change) <= STILL_CHANGING_FRAMES
+    {
         demoted_until = demoted_until.map(|until| until.max(frame + REPROMOTE_AFTER_STABLE_FRAMES));
     }
     if demoted_until.is_some_and(|until| frame >= until) {
@@ -414,15 +420,20 @@ pub(crate) fn note_unchanged_repaint(window: &mut Window, id: &GlobalElementId) 
 /// Records work completed for the layer in this frame. One unit is the
 /// work of drawing its visible content directly; overscan and rows rebuilt
 /// for hover count too. The next prepaint can fall back before doing more.
+///
+/// A repaint on a frame that did not scroll, as for the hover a scroll leaves
+/// behind when it stops, is not counted: the budget asks whether the layer
+/// pays for itself while scrolling. Content changing on frame after frame
+/// without a scroll is demoted by how often it changes.
 pub(crate) fn note_work(window: &mut Window, id: &GlobalElementId, work: f32) {
     let frame = window.fast_layers.frame;
     if let Some(layer) = window.fast_layers.layers.get_mut(id) {
-        layer.policy.work.note(frame, work);
-        if layer.policy.last_seen_frame == frame
-            && layer.policy.last_decision == Some(Decision::Repaint)
-            && layer.policy.last_content_change == frame
-        {
-            layer.policy.work.note_refresh(frame, work);
+        let policy = &mut layer.policy;
+        let idle_repaint = policy.last_seen_frame == frame
+            && policy.last_decision == Some(Decision::Repaint)
+            && policy.last_scrolled_frame != Some(frame);
+        if !idle_repaint {
+            policy.work.note(frame, work);
         }
     }
 }
