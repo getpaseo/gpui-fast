@@ -18,7 +18,6 @@ use crate::{
     App, AtlasTile, Bounds, ClipMask, Corners, DevicePixels, GlobalElementId, Overflow, Pixels,
     Point, PolychromeSprite, PrepaintStateIndex, Rgba, ScaledPixels, Scene, Size, Style, TileCoord,
     Window, WindowBackgroundAppearance,
-    fast::transform::first_transform_in_layer,
     fast::{
         dependencies::{DependencyRecording, RenderDependencies},
         layers::{
@@ -33,7 +32,7 @@ use crate::{
         },
     },
     point,
-    scene::{PaintOperation, Primitive, TransformIndex},
+    scene::{PaintOperation, Primitive},
     size as size2,
 };
 use collections::FxHashMap;
@@ -396,13 +395,7 @@ pub(crate) fn composite_at(
             let record = layer.record.take().expect("checked above");
             crate::fast::layers::policy::defer_unbaked(window, id);
             draw_into_frame(window, record.content.operations(), translation);
-            let viewports = viewports(window);
-            insert_overlay(
-                &mut window.next_frame.scene,
-                &record.overlay,
-                translation,
-                viewports,
-            );
+            record.overlay.draw(window, translation);
             return;
         }
     }
@@ -411,9 +404,8 @@ pub(crate) fn composite_at(
 
 /// Composites the layer of the container `id` into the frame at
 /// `translation`, `dirtied` of its tiles new this frame: its tile quads
-/// over the viewport, the current content mask, and its [`LayerFrame`].
-/// Content whose overlay cannot be drawn over its tiles
-/// ([`LayerRecord::has_paths`]) is drawn into the frame instead.
+/// over the viewport, the current content mask, its [`LayerFrame`], and its
+/// overlay over them.
 pub(crate) fn insert_layer(
     window: &mut Window,
     id: &GlobalElementId,
@@ -440,19 +432,9 @@ pub(crate) fn insert_layer(
         policy::note_work(window, id, 0.);
         return;
     }
-    if record.has_paths {
-        let content = record.content.clone();
-        draw_into_frame(window, content.operations(), translation);
-        return;
-    }
-    let viewports = viewports(window);
+    let overlay = record.overlay.clone();
     insert_tile_quads(&mut window.next_frame.scene, layer, mask, translation);
-    insert_overlay(
-        &mut window.next_frame.scene,
-        &record.overlay,
-        translation,
-        viewports,
-    );
+    overlay.draw(window, translation);
     let stats = &mut window.layout_engine.as_mut().unwrap().retention.stats;
     stats.layer_frames_composited += 1;
     stats.tiles_dirtied += dirtied as u64;
@@ -537,35 +519,19 @@ pub(crate) fn insert_tile_quads(
     scene.layers.frames.push(frame);
 }
 
-/// Inserts into `scene` the overlay a layer keeps apart from its tiles,
-/// moved by `translation` and clipped to `viewport`, after its tile quads,
-/// so that it is drawn over them (see `fast::layers::overlay`).
-fn insert_overlay(
-    scene: &mut Scene,
-    overlay: &[Primitive],
-    translation: Point<ScaledPixels>,
-    viewports: Viewports,
-) {
-    for primitive in overlay {
-        let mut primitive = translate_primitive(primitive, translation);
-        clip_primitive(&mut primitive, viewports);
-        scene.insert_primitive(primitive);
-    }
-}
-
 /// The viewport content drawn into the frame is clipped to: the current
 /// content mask, snapped to device pixels as the frame snaps every
 /// primitive's but a path's, and on [`snap_path`]'s grid, as
 /// `Window::paint_path` takes it, for paths.
 #[derive(Clone, Copy)]
-struct Viewports {
-    snapped: Bounds<ScaledPixels>,
+pub(crate) struct Viewports {
+    pub(crate) snapped: Bounds<ScaledPixels>,
     exact: Bounds<ScaledPixels>,
     /// The current mask, whose rounded rectangle content drawn here adopts.
-    mask: ClipMask<ScaledPixels>,
+    pub(crate) mask: ClipMask<ScaledPixels>,
 }
 
-fn viewports(window: &Window) -> Viewports {
+pub(crate) fn viewports(window: &Window) -> Viewports {
     let mask = window.snapped_content_mask();
     Viewports {
         snapped: mask.bounds,
@@ -684,13 +650,17 @@ pub(crate) fn draw_into_frame<'a>(
 }
 
 /// Narrows every content mask `primitive` carries to `viewports`.
-fn clip_primitive(primitive: &mut Primitive, viewports: Viewports) {
+pub(crate) fn clip_primitive(primitive: &mut Primitive, viewports: Viewports) {
     let mask = match primitive {
         Primitive::Path(_) => &viewports.exact,
         _ => &viewports.snapped,
     };
-    let outer = viewports.mask.with_bounds(*mask);
-    let clip = |content_mask: &mut ClipMask<ScaledPixels>| content_mask.clip_to(&outer);
+    clip_content_masks(primitive, &viewports.mask.with_bounds(*mask));
+}
+
+/// Narrows every content mask `primitive` carries to `outer`.
+pub(crate) fn clip_content_masks(primitive: &mut Primitive, outer: &ClipMask<ScaledPixels>) {
+    let clip = |content_mask: &mut ClipMask<ScaledPixels>| content_mask.clip_to(outer);
     match primitive {
         Primitive::Shadow(p) => clip(&mut p.content_mask),
         Primitive::Quad(p) => clip(&mut p.content_mask),
@@ -756,17 +726,13 @@ fn repaint(
         ScaledPixels(-translation.x.0),
         ScaledPixels(-translation.y.0),
     );
-    let (content, tileable) = translated_scene(&painting.scene, to_content);
+    let content = translated_scene(&painting.scene, to_content);
     let region = painting.painted_region.scale(scale_factor);
     let region = Bounds {
         origin: region.origin + to_content,
         size: region.size,
     };
     let (content, overlay) = crate::fast::layers::overlay::lift(content);
-    let has_paths = content
-        .paint_operations
-        .iter()
-        .any(|operation| matches!(operation, PaintOperation::Primitive(Primitive::Path(_))));
     let mut visible = painting.viewport.scale(scale_factor);
     visible.origin += to_content;
     let mut rendered_work = 0;
@@ -806,7 +772,6 @@ fn repaint(
         hovers,
         dependencies: painting.dependencies.union(&paint_dependencies),
         views,
-        has_paths,
         overlay,
         view_layouts: Rc::new(mem::take(&mut painting.view_layouts)),
         a11y: painting.a11y.take(),
@@ -824,9 +789,6 @@ fn repaint(
         .stats
         .layer_frames_repainted += 1;
     insert_layer(window, &painting.id, translation, dirtied);
-    if !tileable {
-        policy::defer_unbaked(window, &painting.id);
-    }
 }
 
 /// Ends the layers' part of the frame being drawn, before it becomes the
@@ -923,68 +885,49 @@ pub(crate) fn translation(window: &Window, scroll_offset: Point<Pixels>) -> Poin
     )
 }
 
-/// `scene` moved by `delta`, finished, and whether its tiles can hold it.
+/// `scene` moved by `delta`, finished.
 ///
 /// Tiles are hashed, placed and rasterized in untransformed space, so content
 /// a translation moves is moved there instead, to where it lands. Content
-/// under any other transform keeps it, but cannot be held in tiles.
-pub(crate) fn translated_scene(scene: &Scene, delta: Point<ScaledPixels>) -> (Scene, bool) {
+/// under any other transform, and effect groups, keep them, and are left out
+/// of the tiles (see `fast::layers::overlay`).
+pub(crate) fn translated_scene(scene: &Scene, delta: Point<ScaledPixels>) -> Scene {
     let mut translated = Scene::default();
-    let mut tileable = true;
+    let mut groups = scene.groups.clone();
+    for group in &mut groups {
+        group.bounds.origin += delta;
+    }
+    translated.groups = groups.clone();
     let operations = &scene.paint_operations;
     for (position, operation) in operations.iter().enumerate() {
         match operation {
             PaintOperation::Primitive(primitive) => {
-                let index = primitive.transform_index();
-                // A path is transformed on the CPU when it is painted.
-                if index.is_identity() || matches!(primitive, Primitive::Path(_)) {
-                    translated.insert_primitive(translate_primitive(primitive, delta));
-                } else if let Some(moved) = translation_of(scene, index) {
-                    translated.insert_primitive(translate_primitive(primitive, delta + moved));
-                } else {
-                    tileable = false;
-                    let mut entry = scene.transforms.entry(index);
-                    entry.matrix.translation[0] += delta.x.0;
-                    entry.matrix.translation[1] += delta.y.0;
-                    entry.screen_clip = entry.screen_clip.map(|clip| clip.translate(delta));
-                    entry.group = 0;
-                    let index = translated.transforms.intern_entry(entry);
-                    translated.insert_under(primitive.clone(), index, false);
-                }
+                let (primitive, entry) = crate::fast::transform::move_with_transform(
+                    &scene.transforms,
+                    primitive,
+                    delta,
+                );
+                let index = translated.transforms.intern_entry(entry);
+                translated.insert_under(primitive, index, false);
             }
-            PaintOperation::StartLayer(bounds) => {
-                let moved = first_transform_in_layer(&operations[position + 1..])
-                    .and_then(|index| translation_of(scene, index))
-                    .unwrap_or_default();
-                translated.push_layer(Bounds {
-                    origin: bounds.origin + delta + moved,
-                    size: bounds.size,
-                })
-            }
+            PaintOperation::StartLayer(bounds) => crate::fast::transform::push_moved_layer(
+                &mut translated,
+                *bounds,
+                &operations[position + 1..],
+                &scene.transforms,
+                delta,
+                None,
+            ),
             PaintOperation::EndLayer => translated.pop_layer(),
             PaintOperation::FastRoundedClip(clip) => {
                 crate::fast::rounded_clip::record(&mut translated, clip.translated(delta))
             }
         }
     }
+    // Inserting what each group holds grew its bounds, which are final.
+    translated.groups = groups;
     translated.finish();
-    (translated, tileable)
-}
-
-/// What the transform at `index` of `scene` moves content by, if it only
-/// moves it: no scale, rotation, colour filter, effect group or screen clip.
-fn translation_of(scene: &Scene, index: TransformIndex) -> Option<Point<ScaledPixels>> {
-    let matrix = scene.transforms.get(index);
-    (matrix.rotation_scale == [[1., 0.], [0., 1.]]
-        && scene.transforms.filter(index).is_identity()
-        && scene.transforms.group(index) == 0
-        && scene.transforms.screen_clip(index).is_none())
-    .then(|| {
-        point(
-            ScaledPixels(matrix.translation[0]),
-            ScaledPixels(matrix.translation[1]),
-        )
-    })
+    translated
 }
 
 /// `offset`, a scroll offset about to be applied, moved to whole device

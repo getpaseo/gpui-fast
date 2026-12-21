@@ -105,7 +105,7 @@ pub(crate) fn take_event(state: &Rc<Mutex<MacWindowState>>, event: *mut AnyObjec
 
 /// Dispatches the scrolling due in the frame the link has just ticked for.
 pub(crate) fn frame(state: &Rc<Mutex<MacWindowState>>) {
-    let (event, frames, pending) = {
+    let (events, frames, pending) = {
         let mut lock = state.lock();
         // Movement sampled with nobody to take it would be lost.
         if lock.event_callback.is_none() {
@@ -114,14 +114,14 @@ pub(crate) fn frame(state: &Rc<Mutex<MacWindowState>>) {
         let Some(frames) = lock.fast_scroll.frames.clone() else {
             return;
         };
-        let event = lock.fast_scroll.resampler.sample(frame_time(&frames));
-        (event, frames, lock.fast_scroll.resampler.is_pending())
+        let events = lock.fast_scroll.resampler.sample(frame_time(&frames));
+        (events, frames, lock.fast_scroll.resampler.is_pending())
     };
     // A frame with nothing due yet would otherwise let the link pause.
     if pending {
         frames.wake();
     }
-    dispatch(state, event);
+    dispatch(state, events);
 }
 
 fn frame_time(frames: &DisplayLinkFrames) -> FrameTime {

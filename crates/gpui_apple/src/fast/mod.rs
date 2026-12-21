@@ -18,6 +18,7 @@ pub(crate) mod composition;
 mod display_link_timing;
 pub(crate) mod dynamic_textures;
 pub(crate) mod effects;
+mod frame_rate;
 #[cfg(feature = "font-kit")]
 pub(crate) mod font_fallbacks;
 #[cfg(feature = "font-kit")]
@@ -26,6 +27,8 @@ pub(crate) mod instance_buffers;
 #[path = "../../../gpui/src/fast/layer_budget.rs"]
 pub(crate) mod layer_budget;
 pub(crate) mod layers;
+#[cfg(test)]
+mod layers_pixel_tests;
 pub(crate) mod path_textures;
 pub(crate) mod paths;
 pub(crate) mod rounded_clip;

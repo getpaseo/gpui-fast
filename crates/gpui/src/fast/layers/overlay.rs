@@ -10,12 +10,17 @@
 //! come from outside the scene (an imported dma-buf, a video frame) and
 //! change without the scene changing, so a tile would keep a stale copy.
 //!
-//! Instead a layer's content is split in two. The *overlay* is every path
-//! and external texture, and every primitive drawn after something in the
-//! overlay that it overlaps; the tiles are rasterized from the rest. Each composited frame
-//! draws the overlay over the tiles, in drawing order, at the layer's
-//! translation: that is how the window draws it without a layer, path
-//! rasterization included.
+//! Tiles are hashed, placed and rasterized in untransformed space and without
+//! effect groups, so what is drawn under a transform, a colour filter or a
+//! screen clip, what an effect group draws, and the sprite that composites
+//! the group, are not held in them either.
+//!
+//! Instead a layer's content is split in two. The *overlay* is all of that,
+//! and every primitive drawn after something in the overlay that it overlaps;
+//! the tiles are rasterized from the rest. Each composited frame draws the
+//! overlay over the tiles at the layer's translation as painting it there
+//! would: in paint order, with its transforms, clips and layers, and its
+//! effect groups begun and composited anew.
 //!
 //! The pixels come out as without a layer: on any pixel, the primitives
 //! drawing over it are drawn in the same order. One left in the tiles was
@@ -23,30 +28,260 @@
 //! overlap one drawn before it and be in the overlay. Tiles hold exactly the
 //! pixels the window holds after the primitives they were rasterized from,
 //! and the overlay is drawn over them by the frame's own pipelines.
+//!
+//! An overlay as large as the content leaves a composited frame no worse off
+//! than drawing without a layer, which renders, lays out and paints it all
+//! besides, so no size of overlay gives the layer up.
 
 use std::rc::Rc;
 
+use collections::FxHashMap;
+
 use crate::{
-    Bounds, ScaledPixels, Scene,
-    fast::layers::{background::draw_order, scene::visible_bounds},
+    BlendMode, Bounds, ClipMask, EffectGroup, EffectGroupScope, GROUP_CONTENT, Point, ScaledPixels,
+    Scene, TransformTable, TransformationMatrix, Window,
+    fast::layers::{
+        background::draw_order,
+        paint::{Viewports, clip_content_masks, clip_primitive, viewports},
+        scene::visible_bounds,
+    },
+    fast::rounded_clip::ClipOperation,
+    fast::transform::{TransformEntry, map_content_mask, move_with_transform, push_moved_layer},
     point,
-    scene::{PaintOperation, Primitive},
+    scene::{PaintOperation, Primitive, decode_effect_group},
 };
 
-/// Where `primitive` can change pixels: its visible bounds, and for a path
-/// the pixels around them its antialiased edge reaches.
-pub(crate) fn reach(primitive: &Primitive) -> Bounds<ScaledPixels> {
-    let visible = visible_bounds(primitive);
-    match primitive {
-        Primitive::Path(_) => {
-            let edge = ScaledPixels(1.);
-            Bounds::from_corners(
-                visible.origin - point(edge, edge),
-                visible.bottom_right() + point(edge, edge),
-            )
-        }
-        _ => visible,
+/// Whether effect groups are drawn where `window` is painting. A list's layer
+/// draws its rows again without them.
+pub(crate) fn paints_groups(window: &Window) -> bool {
+    window
+        .fast_layers
+        .painting
+        .as_ref()
+        .is_none_or(|painting| painting.input.list_region.is_none())
+}
+
+/// What an effect group's picture is clipped to: `window`, its bounds, or
+/// inside a scroll layer's content all the layer paints, as the content moves
+/// under the viewport.
+pub(crate) fn group_clip(window: &Window, bounds: Bounds<ScaledPixels>) -> Bounds<ScaledPixels> {
+    window
+        .fast_layers
+        .painting
+        .as_ref()
+        .map_or(bounds, |painting| {
+            painting.painted_region.scale(window.scale_factor())
+        })
+}
+
+/// A layer's overlay, in content space: its paint operations, and the
+/// transforms and effect groups they refer to.
+#[derive(Default)]
+pub(crate) struct Overlay {
+    operations: Vec<PaintOperation>,
+    transforms: TransformTable,
+    groups: Vec<EffectGroup>,
+}
+
+impl Overlay {
+    /// The primitives drawn over the tiles, in paint order.
+    pub(crate) fn primitives(&self) -> impl Iterator<Item = &Primitive> {
+        primitives(&self.operations)
     }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.operations.is_empty()
+    }
+
+    /// Draws the overlay into the frame with its content moved by
+    /// `translation` into window space, clipped to the viewport, the current
+    /// content mask, and through the colour filter in force there, as the tiles
+    /// are. To be drawn after the tiles.
+    pub(crate) fn draw(&self, window: &mut Window, translation: Point<ScaledPixels>) {
+        if self.is_empty() {
+            return;
+        }
+        let viewports = viewports(window);
+        let scene = &window.next_frame.scene;
+        // It colours what lands in the frame: what an effect group holds is
+        // coloured with the group's picture.
+        let filter = scene.transforms.filter(scene.current_transform);
+        let scale = window.scale_factor();
+        let window_bounds = Bounds {
+            origin: Point::default(),
+            size: window.viewport_size.scale(scale),
+        };
+        let groups = self.begin_groups(&mut window.next_frame.scene, translation);
+        for (position, operation) in self.operations.iter().enumerate() {
+            match operation {
+                PaintOperation::Primitive(primitive) => {
+                    if let Some((group, slot)) = composited_group(primitive) {
+                        // The group is composited as it was when painted,
+                        // over what it holds now.
+                        if slot == GROUP_CONTENT
+                            && let Some(&id) = groups.get(&group)
+                        {
+                            let scene = &mut window.next_frame.scene;
+                            let mut outer = self.transforms.entry(primitive.transform_index());
+                            outer.group = groups.get(&outer.group).copied().unwrap_or(0);
+                            if outer.group == 0 {
+                                outer.filter = filter.after(&outer.filter);
+                            }
+                            let previous = scene.transforms.intern_entry(outer);
+                            let current = scene.current_transform;
+                            scene
+                                .end_effect_group(EffectGroupScope { previous, id }, window_bounds);
+                            scene.current_transform = current;
+                        }
+                        continue;
+                    }
+                    let (mut primitive, mut entry) =
+                        move_with_transform(&self.transforms, primitive, translation);
+                    if entry.group != 0 {
+                        // A group nothing composites shows nothing.
+                        let Some(&id) = groups.get(&entry.group) else {
+                            continue;
+                        };
+                        entry.group = id;
+                    } else {
+                        entry.filter = filter.after(&entry.filter);
+                    }
+                    if !clip_to_viewport(window, &viewports, &mut primitive, &mut entry) {
+                        continue;
+                    }
+                    let scene = &mut window.next_frame.scene;
+                    let index = scene.transforms.intern_entry(entry);
+                    scene.insert_under(primitive, index, false);
+                }
+                PaintOperation::StartLayer(bounds) => push_moved_layer(
+                    &mut window.next_frame.scene,
+                    *bounds,
+                    &self.operations[position + 1..],
+                    &self.transforms,
+                    translation,
+                    Some(viewports.snapped),
+                ),
+                PaintOperation::EndLayer => window.next_frame.scene.pop_layer(),
+                PaintOperation::FastRoundedClip(clip) => crate::fast::rounded_clip::record(
+                    &mut window.next_frame.scene,
+                    clip.translated(translation),
+                ),
+            }
+        }
+    }
+
+    /// Adds to `scene` the groups the overlay composites, in the order they
+    /// were begun, so that a group still encloses only groups numbered after
+    /// it. Returns the id of each in `scene` by its id here.
+    fn begin_groups(
+        &self,
+        scene: &mut Scene,
+        translation: Point<ScaledPixels>,
+    ) -> FxHashMap<u32, u32> {
+        let mut composited: Vec<u32> = self
+            .primitives()
+            .filter_map(composited_group)
+            .filter(|(_, slot)| *slot == GROUP_CONTENT)
+            .map(|(group, _)| group)
+            .collect();
+        composited.sort_unstable();
+        composited
+            .into_iter()
+            .map(|old| {
+                let mut group = self.groups[old as usize - 1].clone();
+                // A mask covers more than it draws, so it keeps its bounds,
+                // less the margin compositing adds again. Any other group
+                // grows to what is drawn into it.
+                group.bounds = if group.blend == BlendMode::DestinationIn {
+                    let margin = ScaledPixels(group.effect.margin().max(1.0));
+                    let mut bounds = group.bounds.dilate(ScaledPixels(-margin.0));
+                    bounds.origin += translation;
+                    bounds
+                } else {
+                    Bounds::default()
+                };
+                scene.groups.push(group);
+                (old, scene.groups.len() as u32)
+            })
+            .collect()
+    }
+}
+
+/// Clips `primitive`, drawn under `entry`, to the viewport as painting it in
+/// the viewport would: in its own space where the transform keeps rectangles,
+/// and on screen where its screen clip does. `false` if it cannot show.
+fn clip_to_viewport(
+    window: &Window,
+    viewports: &Viewports,
+    primitive: &mut Primitive,
+    entry: &mut TransformEntry,
+) -> bool {
+    let [[_, b], [c, _]] = entry.matrix.rotation_scale;
+    let turned = b != 0.0 || c != 0.0;
+    if entry.matrix == TransformationMatrix::unit() {
+        clip_primitive(primitive, *viewports);
+    } else if !turned {
+        let scale = window.scale_factor();
+        let mut logical = entry.matrix;
+        logical.translation = logical.translation.map(|value| value / scale);
+        let Some(inverse) = logical.inverse() else {
+            return false;
+        };
+        let mask = map_content_mask(&window.clip_mask(), &inverse);
+        let mask: ClipMask<ScaledPixels> = mask
+            .scale(scale)
+            .with_bounds(window.cover_bounds(mask.bounds));
+        clip_content_masks(primitive, &mask);
+    }
+    if turned || entry.screen_clip.is_some() {
+        let mut clip = viewports.mask.with_bounds(viewports.snapped);
+        if let Some(own) = &entry.screen_clip {
+            clip.clip_to(own);
+        }
+        entry.screen_clip = Some(clip);
+    }
+    true
+}
+
+fn primitives(operations: &[PaintOperation]) -> impl Iterator<Item = &Primitive> {
+    operations.iter().filter_map(|operation| match operation {
+        PaintOperation::Primitive(primitive) => Some(primitive),
+        _ => None,
+    })
+}
+
+/// The group and texture slot `primitive` composites, if it is the sprite of
+/// an effect group.
+fn composited_group(primitive: &Primitive) -> Option<(u32, u8)> {
+    match primitive {
+        Primitive::PolychromeSprite(sprite) => decode_effect_group(sprite.tile.texture_id),
+        _ => None,
+    }
+}
+
+/// Where `primitive`, drawn under its entry of `transforms`, can change
+/// pixels: its visible bounds where they land, and for a path or a
+/// transformed shape the pixels around them its antialiased edge reaches.
+fn reach(transforms: &TransformTable, primitive: &Primitive) -> Bounds<ScaledPixels> {
+    let visible = visible_bounds(primitive);
+    let index = primitive.transform_index();
+    let landing = if index.is_identity() {
+        if !matches!(primitive, Primitive::Path(_)) {
+            return visible;
+        }
+        visible
+    } else {
+        let landing = transforms.get(index).transform_bounds(&visible);
+        match transforms.screen_clip(index) {
+            Some(clip) => landing.intersect(&clip.bounds),
+            None => landing,
+        }
+    };
+    let edge = ScaledPixels(1.);
+    Bounds::from_corners(
+        landing.origin - point(edge, edge),
+        landing.bottom_right() + point(edge, edge),
+    )
 }
 
 /// The rank of a primitive's kind among the batches of one draw order, as
@@ -65,33 +300,52 @@ fn rank(primitive: &Primitive) -> u8 {
     }
 }
 
-/// Whether `primitive` always goes in the overlay, never in the tiles.
+/// Whether tiles cannot hold `primitive`.
 fn lifted(primitive: &Primitive) -> bool {
     matches!(
         primitive,
         Primitive::Path(_) | Primitive::ExternalTexture(_)
-    )
+    ) || !primitive.transform_index().is_identity()
+        || composited_group(primitive).is_some()
 }
 
-/// `operations`, as a scene recorded them (each primitive holding the draw
-/// order the scene gave it), split into the operations tiles are rasterized
-/// from and the overlay, in drawing order. `None` when they paint no path
-/// or external texture, and the tiles hold them all.
+/// The split of a list row, which is never drawn from tiles: its paths and
+/// external textures and what overlaps them, apart from the rest. `None` when
+/// it paints none, or clips to rounded corners and is kept whole.
 pub(crate) fn split(
     operations: &[PaintOperation],
 ) -> Option<(Vec<PaintOperation>, Vec<Primitive>)> {
-    let painted_lifted = operations.iter().any(
-        |operation| matches!(operation, PaintOperation::Primitive(primitive) if lifted(primitive)),
-    );
-    if !painted_lifted {
-        return None;
-    }
-    // A lifted primitive cannot carry scope markers. Keep scoped paths in
-    // their recorded scene and use the retained paint replay path instead.
     if operations
         .iter()
         .any(|operation| matches!(operation, PaintOperation::FastRoundedClip(_)))
     {
+        return None;
+    }
+    let untransformed = TransformTable::default();
+    let (rest, overlay) = partition(
+        operations,
+        |primitive| reach(&untransformed, primitive),
+        |primitive| {
+            matches!(
+                primitive,
+                Primitive::Path(_) | Primitive::ExternalTexture(_)
+            )
+        },
+    )?;
+    Some((rest, primitives(&overlay).cloned().collect()))
+}
+
+/// `operations`, as a scene recorded them (each primitive holding the draw
+/// order the scene gave it), split into those left behind and those of the
+/// overlay, both in paint order: every primitive `lifted` names, and what is
+/// drawn after one of the overlay that it overlaps. `reach` is where a
+/// primitive can change pixels. `None` when `lifted` names none.
+fn partition(
+    operations: &[PaintOperation],
+    reach: impl Fn(&Primitive) -> Bounds<ScaledPixels>,
+    lifted: impl Fn(&Primitive) -> bool,
+) -> Option<(Vec<PaintOperation>, Vec<PaintOperation>)> {
+    if !primitives(operations).any(&lifted) {
         return None;
     }
     // Every primitive in the order the renderer draws them: by draw order,
@@ -110,7 +364,6 @@ pub(crate) fn split(
     let mut in_overlay = vec![false; operations.len()];
     let mut reaches: Vec<Bounds<ScaledPixels>> = Vec::new();
     let mut union: Option<Bounds<ScaledPixels>> = None;
-    let mut overlay = Vec::new();
     for ((_, _, ix), primitive) in sequence {
         let reach = reach(primitive);
         if lifted(primitive)
@@ -120,28 +373,56 @@ pub(crate) fn split(
             in_overlay[ix] = true;
             union = Some(union.map_or(reach, |union| union.union(&reach)));
             reaches.push(reach);
-            overlay.push(primitive.clone());
         }
     }
-    let tiles = operations
-        .iter()
-        .zip(&in_overlay)
-        .filter(|(_, in_overlay)| !**in_overlay)
-        .map(|(operation, _)| match operation {
-            PaintOperation::Primitive(primitive) => PaintOperation::Primitive(primitive.clone()),
-            PaintOperation::StartLayer(bounds) => PaintOperation::StartLayer(*bounds),
-            PaintOperation::EndLayer => PaintOperation::EndLayer,
-            PaintOperation::FastRoundedClip(clip) => PaintOperation::FastRoundedClip(*clip),
-        })
-        .collect();
+    let mut tiles = Vec::new();
+    let mut overlay = Vec::new();
+    for (operation, in_overlay) in operations.iter().zip(in_overlay) {
+        match operation {
+            PaintOperation::Primitive(primitive) => {
+                let into = if in_overlay { &mut overlay } else { &mut tiles };
+                into.push(PaintOperation::Primitive(primitive.clone()));
+            }
+            PaintOperation::StartLayer(bounds) => {
+                tiles.push(PaintOperation::StartLayer(*bounds));
+                overlay.push(PaintOperation::StartLayer(*bounds));
+            }
+            PaintOperation::EndLayer => {
+                tiles.push(PaintOperation::EndLayer);
+                // A layer or clip holding nothing of the overlay is left out.
+                match overlay.last() {
+                    Some(PaintOperation::StartLayer(_)) => {
+                        overlay.pop();
+                    }
+                    _ => overlay.push(PaintOperation::EndLayer),
+                }
+            }
+            PaintOperation::FastRoundedClip(clip) => {
+                tiles.push(PaintOperation::FastRoundedClip(*clip));
+                match (clip, overlay.last()) {
+                    (
+                        ClipOperation::End,
+                        Some(PaintOperation::FastRoundedClip(ClipOperation::Begin(_))),
+                    ) => {
+                        overlay.pop();
+                    }
+                    _ => overlay.push(PaintOperation::FastRoundedClip(*clip)),
+                }
+            }
+        }
+    }
     Some((tiles, overlay))
 }
 
 /// `content`, a layer's finished content scene, split into the finished
-/// scene its tiles are rasterized from and its overlay (see [`split`]).
-pub(crate) fn lift(content: Scene) -> (Scene, Rc<[Primitive]>) {
-    let Some((tiles, overlay)) = split(&content.paint_operations) else {
-        return (content, Rc::from([]));
+/// scene its tiles are rasterized from and its overlay.
+pub(crate) fn lift(content: Scene) -> (Scene, Rc<Overlay>) {
+    let Some((tiles, overlay)) = partition(
+        &content.paint_operations,
+        |primitive| reach(&content.transforms, primitive),
+        lifted,
+    ) else {
+        return (content, Rc::default());
     };
     let mut rest = Scene::default();
     for operation in tiles {
@@ -155,5 +436,10 @@ pub(crate) fn lift(content: Scene) -> (Scene, Rc<[Primitive]>) {
         }
     }
     rest.finish();
-    (rest, overlay.into())
+    let overlay = Overlay {
+        operations: overlay,
+        transforms: content.transforms,
+        groups: content.groups,
+    };
+    (rest, Rc::new(overlay))
 }

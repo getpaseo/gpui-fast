@@ -762,10 +762,12 @@ fn foretold_hit_test(
     }
     for row in rows.values().rev() {
         let delta = row.delta(translation, scale_factor);
-        for hitbox in input::LayerInput::hitboxes_at(&row.hitboxes, delta, viewport)
-            .collect::<SmallVec<[Hitbox; 4]>>()
-            .iter()
-            .rev()
+        for hitbox in
+            input::LayerInput::hitboxes_at(&row.hitboxes, &row.hitbox_transforms, delta, viewport)
+                .map(|(hitbox, _)| hitbox)
+                .collect::<SmallVec<[Hitbox; 4]>>()
+                .iter()
+                .rev()
         {
             hit.visit(hitbox, position);
         }
@@ -3056,8 +3058,7 @@ pub(crate) fn end_paint_rows(window: &mut Window, cx: &mut App, id: Option<&Glob
         hovers: Rc::from([]),
         dependencies,
         views,
-        has_paths: false,
-        overlay: Rc::from([]),
+        overlay: Rc::default(),
         view_layouts: Rc::default(),
         a11y: None,
     });

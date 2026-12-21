@@ -11,10 +11,11 @@
 //!
 //! It only interpolates. A frame never moves past what the input reported,
 //! and everything reported is delivered. Whatever is held goes out at once
-//! when the gesture is cancelled or turns back. When the fingers lift it
-//! drains over the next frames instead, and momentum carries on along the same
-//! path: delivering it at once would jump ahead by the lag, and then stand
-//! still while momentum fell behind again.
+//! when the gesture is cancelled, and whole in the next frame when it turns
+//! back: a turn dispatched as it arrives would move the content between two
+//! frames. When the fingers lift it drains over the next frames instead, and
+//! momentum carries on along the same path: delivering it at once would jump
+//! ahead by the lag, and then stand still while momentum fell behind again.
 
 use gpui::{ScrollDelta, ScrollEvent, TouchPhase, point, px};
 use objc2_app_kit::NSEventPhase;
@@ -203,6 +204,9 @@ impl Held {
 #[derive(Default)]
 pub(crate) struct ScrollResampler {
     held: Option<Held>,
+    /// Events owed in full to the next frame: a turn, and what was held when
+    /// it came.
+    due: Vec<ScrollEvent>,
     /// The running average interval between reports, once there is one.
     report_interval: Option<f64>,
     intervals_seen: u32,
@@ -226,10 +230,23 @@ impl ScrollResampler {
                 ..event
             }];
         }
-        let mut events = Vec::from_iter(self.flush());
+        let turns = kind == ScrollKind::Continuous && self.turns_back(&event);
+        let mut events = self.flush();
         self.held = (kind != ScrollKind::Discrete).then(|| Held::new(time, event.clone()));
         events.push(event);
+        if turns {
+            self.due = events;
+            return Vec::new();
+        }
         events
+    }
+
+    /// Whether `event` turns the gesture in progress back the way it came.
+    fn turns_back(&self, event: &ScrollEvent) -> bool {
+        self.held.as_ref().is_some_and(|held| {
+            Offset::of(&event.delta).opposes(held.last_step)
+                && event.modifiers == held.latest.modifiers
+        })
     }
 
     /// Keeps the gesture in progress going past the lifting of the fingers.
@@ -276,28 +293,36 @@ impl ScrollResampler {
     }
 
     /// The movement due in `frame`.
-    pub(crate) fn sample(&mut self, frame: FrameTime) -> Option<ScrollEvent> {
+    pub(crate) fn sample(&mut self, frame: FrameTime) -> Vec<ScrollEvent> {
         let delay = (self.report_interval() + DELIVERY_MARGIN).clamp(MIN_DELAY, MAX_DELAY);
-        let held = self.held.as_mut()?;
-        let now = frame.target - frame.interval;
-        held.sampled_to = held.sampled_to.max(now - delay);
-        let position = held.position_at(held.sampled_to);
-        held.deliver(position)
+        let mut events = std::mem::take(&mut self.due);
+        if let Some(held) = self.held.as_mut() {
+            let now = frame.target - frame.interval;
+            held.sampled_to = held.sampled_to.max(now - delay);
+            let position = held.position_at(held.sampled_to);
+            events.extend(held.deliver(position));
+        }
+        events
     }
 
     /// Everything still held.
-    pub(crate) fn flush(&mut self) -> Option<ScrollEvent> {
-        let held = self.held.as_mut()?;
-        let newest = held.newest();
-        held.path = VecDeque::from([newest]);
-        held.deliver(newest.at)
+    pub(crate) fn flush(&mut self) -> Vec<ScrollEvent> {
+        let mut events = std::mem::take(&mut self.due);
+        if let Some(held) = self.held.as_mut() {
+            let newest = held.newest();
+            held.path = VecDeque::from([newest]);
+            events.extend(held.deliver(newest.at));
+        }
+        events
     }
 
     /// Whether a later frame has movement to take.
     pub(crate) fn is_pending(&self) -> bool {
-        self.held
-            .as_ref()
-            .is_some_and(|held| !held.newest().at.minus(held.delivered).is_negligible())
+        !self.due.is_empty()
+            || self
+                .held
+                .as_ref()
+                .is_some_and(|held| !held.newest().at.minus(held.delivered).is_negligible())
     }
 
     fn report_interval(&self) -> f64 {
@@ -577,7 +602,7 @@ mod tests {
     }
 
     #[test]
-    fn turning_back_delivers_what_is_held_and_the_turn_at_once() {
+    fn turning_back_delivers_what_is_held_and_the_turn_in_the_next_frame() {
         let mut resampler = ScrollResampler::default();
         resampler.push(
             1.0,
@@ -594,7 +619,18 @@ mod tests {
             ScrollKind::Continuous,
             pixels(0., -4., TouchPhase::Moved),
         );
-        let out: Vec<_> = out.iter().map(dy).collect();
+        assert!(out.is_empty(), "a turn waits for the frame too");
+        assert!(resampler.is_pending());
+
+        let interval = 1. / 120.;
+        let out: Vec<_> = resampler
+            .sample(FrameTime {
+                target: 1.023 + interval,
+                interval,
+            })
+            .into_iter()
+            .map(|event| dy(&event))
+            .collect();
         assert_eq!(out, [10., -4.]);
         assert!(!resampler.is_pending());
     }
@@ -691,7 +727,7 @@ mod tests {
                         target: 2.0,
                         interval: 1. / 60.
                     })
-                    .is_none()
+                    .is_empty()
             );
         }
     }

@@ -839,7 +839,10 @@ impl MacWindowState {
             return;
         }
         match &mut self.frame_source {
-            FrameSource::View(frames) => frames.resume(),
+            FrameSource::View(frames) => {
+                crate::fast::frame_rate::follow_screen(frames, self.native_window);
+                frames.resume();
+            }
             FrameSource::DisplayLink(frame_source) => {
                 if let Some(existing) = frame_source.as_mut() {
                     existing.stop();
@@ -3279,6 +3282,9 @@ extern "C" fn window_did_change_screen(this: &AnyObject, _: Sel, _: *mut AnyObje
     let mut lock = window_state.as_ref().lock();
     if matches!(lock.frame_source, FrameSource::DisplayLink(_)) {
         lock.start_display_link();
+    }
+    if let FrameSource::View(frames) = &lock.frame_source {
+        crate::fast::frame_rate::follow_screen(frames, lock.native_window);
     }
     drop(lock);
     update_window_scale_factor(&window_state);

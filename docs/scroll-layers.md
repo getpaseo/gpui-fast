@@ -99,7 +99,8 @@ each frame it then takes one of three paths (`fast::layers::policy::decide`):
 
 - **Composite.** Only the scroll offset changed: no view in the content was
   notified or read anything that changed, and no hover changed. The content is
-  not prepainted or painted. Its hitboxes are carried over, translated. Its
+  not prepainted or painted. Its hitboxes are carried over, moved by the
+  scroll, and their transforms with them. Its
   listeners, cursor styles and dispatch subtree are carried over too
   (`fast::layers::reuse`). The tiles that cover the viewport go into the scene
   as polychrome sprites with reserved texture ids.
@@ -114,7 +115,9 @@ each frame it then takes one of three paths (`fast::layers::policy::decide`):
   happens when a layer cannot guarantee identical pixels or current window
   coordinates, for example:
   - the background under the viewport is not one opaque solid quad (a
-    list's rows are replayed over whatever is under them instead);
+    list's rows are replayed over whatever is under them instead), or a
+    colour filter around the container, which the tiles are drawn through,
+    would change its colour;
   - the content has deferred or anchored elements, a focused input, or
     surfaces, or something in it (an element, or a view drawn in it) asked
     for an animation frame this frame or the last;
@@ -183,19 +186,33 @@ layer held it does not count as a changed frame. After 1920 quiet frames the
 backoff resets. This is a work estimate, not a measurement of GPU
 time, and does not depend on the monitor's refresh rate.
 
-Paths are never rasterized into tiles: the path shaders antialias with
+Some content is never rasterized into tiles. Path shaders antialias with
 screen-space derivatives (`dpdx`/`dfdx`/`ddx`), taken within the 2×2 pixel
 quads the GPU shades together, so a tile composited at an odd translation can
-come out one level apart on a path's edge pixels. Instead the content is split
-(`fast::layers::overlay`): its paths, and everything drawn after a path or
-after such a primitive that overlaps it, are the layer's *overlay*, kept out
-of the tiles and drawn over them in the frame, in drawing order, wherever the
-layer is composited. On every pixel the primitives drawing it are then drawn
-in the same order as without a layer, and the paths are rasterized where they
-show. A list's layer, which replays its rows, draws their paths in order with
-the rest and has no overlay. A table in a rounded frame, whose corner notches are paths under the
-frame's border, composites with only the paths and the border drawn each
-frame.
+come out one level apart on a path's edge pixels. External textures change
+without the scene changing. Tiles are also hashed, placed and rasterized
+without transforms, colour filters, screen clips or effect groups. Instead the
+content is split (`fast::layers::overlay`): all of that, and everything drawn
+after it that overlaps it, is the layer's *overlay*, kept out of the tiles and
+drawn over them in the frame, in paint order, wherever the layer is
+composited. On every pixel the primitives drawing it are then drawn in the
+same order as without a layer. A table in a rounded frame, whose corner
+notches are paths under the frame's border, composites with only the paths and
+the border drawn each frame. An overlay as large as the content does not give
+the layer up: a composited frame still skips rendering, layout and paint.
+
+A colour filter around the container colours the tiles and the overlay alike.
+It filters a tile's pixels after they are blended, so subpixel text under a
+filter that mixes channels can have other fringes than drawn without a layer.
+
+A transform in the overlay was computed where the content was painted, and is
+moved by the scroll since. That rounds differently in the last bits from
+computing it where the content is now, so under a scale or a rotation a pixel
+on an edge can come out differently from drawing without a layer, and a scaled
+clip edge that lands exactly on a device pixel can move by a row.
+
+A list's layer replays its rows and has no overlay: it draws their paths in
+order with the rest, and paints what an effect group holds shape by shape.
 
 ### Changes inside a list's rows
 

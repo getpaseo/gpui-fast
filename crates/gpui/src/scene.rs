@@ -40,8 +40,8 @@ impl From<bool> for PaddedBool32 {
 /// What [`Scene::begin_effect_group`] returns for [`Scene::end_effect_group`].
 #[derive(Clone, Copy, Debug)]
 pub struct EffectGroupScope {
-    previous: TransformIndex,
-    id: u32,
+    pub(crate) previous: TransformIndex,
+    pub(crate) id: u32,
 }
 
 /// An index into a scene's transform table. Index 0 is the identity.
@@ -316,7 +316,7 @@ pub enum GroupEffect {
 
 impl GroupEffect {
     /// How far past the picture's bounds the effect reaches, in device pixels.
-    fn margin(&self) -> f32 {
+    pub(crate) fn margin(&self) -> f32 {
         match self {
             GroupEffect::None | GroupEffect::Isolate => 0.0,
             GroupEffect::Blur { sigma } | GroupEffect::DropShadow { sigma, .. } => {

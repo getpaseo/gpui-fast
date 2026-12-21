@@ -9,10 +9,13 @@
 //! before it sees input that could observe them.
 
 use crate::{
-    App, Bounds, ClipMask, ContentMask, GlobalElementId, Hitbox, Pixels, PlatformInput, Point, Window,
+    App, Bounds, ClipMask, ContentMask, GlobalElementId, Hitbox, Pixels, PlatformInput, Point,
+    Window,
     elements::ScrollHandleState,
     fast::layers::{COMPILED, Layer, policy::Decision},
     fast::splice::view_entity,
+    fast::transform::HitboxPlacement,
+    window::HitboxTransforms,
 };
 use collections::FxHashMap;
 use std::{
@@ -90,26 +93,39 @@ thread_local! {
 }
 
 impl LayerInput {
-    /// `hitboxes`, moved by `delta` and clipped to `viewport`.
-    pub(crate) fn hitboxes_at(
-        hitboxes: &[Hitbox],
+    /// `hitboxes`, whose placements are among `transforms`, as they show with
+    /// their content moved by `delta` under `viewport`, each with its
+    /// placement moved along. A placed hitbox's bounds and content mask are in
+    /// its own space, which `viewport` is taken into.
+    pub(crate) fn hitboxes_at<'a>(
+        hitboxes: &'a [Hitbox],
+        transforms: &'a HitboxTransforms,
         delta: Point<Pixels>,
         viewport: Bounds<Pixels>,
-    ) -> impl Iterator<Item = Hitbox> {
-        hitboxes.iter().map(move |hitbox| Hitbox {
-            id: hitbox.id,
-            bounds: Bounds {
-                origin: hitbox.bounds.origin + delta,
-                size: hitbox.bounds.size,
-            },
-            content_mask: ContentMask {
+    ) -> impl Iterator<Item = (Hitbox, Option<Rc<HitboxPlacement>>)> + 'a {
+        hitboxes.iter().map(move |hitbox| {
+            let placement = transforms
+                .get(&hitbox.id)
+                .map(|placement| placement.moved(delta, viewport));
+            let shown = placement
+                .as_ref()
+                .map_or(viewport, |placement| placement.local_bounds(viewport));
+            let hitbox = Hitbox {
+                id: hitbox.id,
                 bounds: Bounds {
-                    origin: hitbox.content_mask.bounds.origin + delta,
-                    size: hitbox.content_mask.bounds.size,
-                }
-                .intersect(&viewport),
-            },
-            behavior: hitbox.behavior,
+                    origin: hitbox.bounds.origin + delta,
+                    size: hitbox.bounds.size,
+                },
+                content_mask: ContentMask {
+                    bounds: Bounds {
+                        origin: hitbox.content_mask.bounds.origin + delta,
+                        size: hitbox.content_mask.bounds.size,
+                    }
+                    .intersect(&shown),
+                },
+                behavior: hitbox.behavior,
+            };
+            (hitbox, placement)
         })
     }
 }
@@ -319,21 +335,26 @@ pub(crate) fn painted(window: &mut Window, id: &GlobalElementId, painting: Paint
 /// kept, for the hitbox to be clipped anew once the content has scrolled.
 pub(crate) fn hitbox_mask(window: &mut Window) -> ClipMask<Pixels> {
     let mask = window.clip_mask();
-    let turned = crate::fast::transform::screen_clip(window).is_some();
+    // A placed hitbox's mask is in its own space, which the viewport and a
+    // list's region are taken into.
+    let placed = crate::fast::transform::places_hitboxes(window);
+    let transform = window.transformation;
+    let local = |bounds| {
+        if placed {
+            crate::fast::transform::local_bounds(bounds, &transform)
+        } else {
+            bounds
+        }
+    };
     let Some(painting) = window.fast_layers.painting.as_mut() else {
         return mask;
     };
     let noted = match painting.input.list_region {
-        Some(region) => unclip(mask, painting.viewport, region),
+        Some(region) => unclip(mask, local(painting.viewport), local(region)),
         None => mask,
     };
     painting.input.hitbox_masks.push(noted);
-    // Turned, the mask is not in the viewport's space: the hitbox's placement
-    // clips it to the viewport instead.
-    if turned {
-        return mask;
-    }
-    ClipMask::new(mask.bounds.intersect(&painting.viewport))
+    ClipMask::new(mask.bounds.intersect(&local(painting.viewport)))
 }
 
 /// `mask`, a mask inside `viewport`, with each edge it shares with

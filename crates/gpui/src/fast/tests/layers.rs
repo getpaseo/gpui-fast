@@ -2,9 +2,9 @@
 
 use crate::AppContext as _;
 use crate::{
-    AtlasTextureId, AtlasTextureKind, AtlasTile, Bounds, ClipMask, DevicePixels, Hsla,
-    LayerFrame, LayerKey, MonochromeSprite, Path, PolychromeSprite, Quad, ScaledPixels, Scene,
-    Shadow, SubpixelSprite, TileCoord, TileId, Underline, decode_layer_tile,
+    AtlasTextureId, AtlasTextureKind, AtlasTile, Bounds, ClipMask, DevicePixels, Hsla, LayerFrame,
+    LayerKey, MonochromeSprite, Path, PolychromeSprite, Quad, ScaledPixels, Scene, Shadow,
+    SubpixelSprite, TileCoord, TileId, Underline, decode_layer_tile,
     fast::layers::scene::translate_primitive, layer_tile_id, layer_tile_texture_id, point, px,
     scene::Primitive, size,
 };
@@ -1589,12 +1589,15 @@ mod paint {
             assert_eq!(stats.layer_frames_composited, 1);
             let layer = window.fast_layers.layers.values().next().expect("a layer");
             let record = layer.record.as_ref().expect("painted");
-            assert!(!record.has_paths);
             assert!(
                 record.content.scene().unwrap().paths.is_empty(),
                 "the tiles hold no path"
             );
-            assert_eq!(record.overlay.len(), 1, "the layer keeps the path apart");
+            assert_eq!(
+                record.overlay.primitives().count(),
+                1,
+                "the layer keeps the path apart"
+            );
             let scene = &window.rendered_frame.scene;
             assert!(!tile_quads(scene).is_empty(), "the tiles are composited");
             assert_eq!(scene.layers.frames.len(), 1);
@@ -1687,7 +1690,11 @@ mod paint {
                 record.content.scene().unwrap().external_textures.is_empty(),
                 "the tiles hold no external texture"
             );
-            assert_eq!(record.overlay.len(), 1, "the layer keeps the texture apart");
+            assert_eq!(
+                record.overlay.primitives().count(),
+                1,
+                "the layer keeps the texture apart"
+            );
             let scene = &window.rendered_frame.scene;
             assert!(!tile_quads(scene).is_empty(), "the tiles are composited");
             assert_eq!(
@@ -3002,10 +3009,9 @@ mod policies {
         crate::AppContext::update_window(cx, window, |_, window, _| {
             let layer = window.fast_layers.layers.values().next().expect("a layer");
             let record = layer.record.as_ref().expect("painted");
-            assert!(!record.has_paths);
             let kinds: Vec<_> = record
                 .overlay
-                .iter()
+                .primitives()
                 .map(|primitive| matches!(primitive, crate::scene::Primitive::Path(_)))
                 .collect();
             assert_eq!(kinds, [true, false], "the path and the quad over it");
@@ -4362,5 +4368,363 @@ mod integration {
         // The glyph lies between 15 and 24 px below the line's top, so a line
         // 20 px above the window shows its bottom 4 px.
         assert_eq!(glyphs_drawn(-20.), 1, "a glyph reaching into the window");
+    }
+}
+
+/// Content a layer's tiles cannot hold is drawn over them, and the layer
+/// keeps compositing. What it looks like is checked in pixels by
+/// `gpui_cpu_renderer/tests/scroll_layers.rs`.
+mod overlay {
+    use super::decisions::{LayerPage, page, promote, scroll};
+    use super::invalidation::{draw, with_window};
+    use crate::{
+        AnyElement, Bounds, Hsla, IntoElement, PaintOperation, ParentElement as _, Path, Pixels,
+        Primitive, Radians, Scene, Styled as _, TestAppContext, TransformationMatrix, Window,
+        WindowHandle, canvas, div, fill, point, px, rgb, size,
+    };
+    use std::rc::Rc;
+
+    const FRAMES: u64 = 60;
+
+    /// A 60 by 30 px canvas, 120 px down the content, so that it is on screen
+    /// for the whole of the scroll.
+    fn painting(paint: fn(Bounds<Pixels>, &mut Window)) -> AnyElement {
+        div()
+            .pt(px(120.))
+            .child(
+                canvas(
+                    |_, _, _| {},
+                    move |bounds, _, window, _| paint(bounds, window),
+                )
+                .w(px(60.))
+                .h(px(30.)),
+            )
+            .into_any_element()
+    }
+
+    /// Scrolls a container holding `extra` a pixel at a time once it has a
+    /// layer, checking every frame is composited from it, and returns the
+    /// window for its last frame to be looked at.
+    fn scroll_composited(
+        cx: &mut TestAppContext,
+        extra: impl Fn() -> AnyElement + 'static,
+    ) -> WindowHandle<LayerPage> {
+        let handle = page(cx, false);
+        let window = handle.into();
+        handle
+            .update(cx, |page, _, cx| {
+                page.extra = Some(Rc::new(extra));
+                cx.notify();
+            })
+            .unwrap();
+        draw(cx, window);
+        promote(cx, window);
+        with_window(cx, window, |window, _| window.reset_layout_stats());
+        for _ in 0..FRAMES {
+            scroll(cx, window, -1.);
+        }
+        let stats = with_window(cx, window, |window, _| window.layout_stats());
+        assert!(
+            stats.layer_frames_composited >= FRAMES
+                && stats.layer_frames_repainted <= 2
+                && stats.layers_demoted == 0,
+            "{} composited, {} repainted, {} demoted",
+            stats.layer_frames_composited,
+            stats.layer_frames_repainted,
+            stats.layers_demoted
+        );
+        handle
+    }
+
+    fn last_frame(cx: &mut TestAppContext, window: WindowHandle<LayerPage>, check: fn(&Scene)) {
+        with_window(cx, window.into(), |window, _| {
+            check(&window.rendered_frame.scene)
+        });
+    }
+
+    fn red() -> Hsla {
+        rgb(0xff0000).into()
+    }
+
+    fn blue() -> Hsla {
+        rgb(0x0000ff).into()
+    }
+
+    fn turned_quad(bounds: Bounds<Pixels>, window: &mut Window) {
+        window.with_transformation_about(
+            bounds.center(),
+            TransformationMatrix::unit().rotate(Radians(0.5)),
+            |window| window.paint_quad(fill(bounds, red())),
+        );
+    }
+
+    #[crate::test]
+    fn turned_content_keeps_the_layer(cx: &mut TestAppContext) {
+        if !crate::fast::layers::COMPILED {
+            return;
+        }
+        let window = scroll_composited(cx, || painting(turned_quad));
+        last_frame(cx, window, |scene| {
+            let turned = scene
+                .quads
+                .iter()
+                .find(|quad| quad.background == red().into());
+            let turned = turned.expect("the turned quad is in the frame");
+            assert_ne!(turned.transform_index().0, 0, "and still turned");
+        });
+    }
+
+    #[crate::test]
+    fn content_painted_over_turned_content_stays_over_it(cx: &mut TestAppContext) {
+        if !crate::fast::layers::COMPILED {
+            return;
+        }
+        let window = scroll_composited(cx, || {
+            painting(|bounds, window| {
+                turned_quad(bounds, window);
+                let over = Bounds::new(bounds.center(), size(px(10.), px(10.)));
+                window.paint_quad(fill(over, blue()));
+            })
+        });
+        last_frame(cx, window, |scene| {
+            let order_of = |color: Hsla| {
+                scene
+                    .quads
+                    .iter()
+                    .find(|quad| quad.background == color.into())
+                    .expect("both quads are in the frame")
+                    .order
+            };
+            assert!(order_of(blue()) > order_of(red()));
+        });
+    }
+
+    #[crate::test]
+    fn a_translucent_group_keeps_the_layer(cx: &mut TestAppContext) {
+        if !crate::fast::layers::COMPILED {
+            return;
+        }
+        let window = scroll_composited(cx, || {
+            painting(|bounds, window| {
+                window.with_effect_group(0.5, |window| {
+                    window.paint_quad(fill(bounds, red()));
+                    let over = Bounds::new(bounds.center(), size(px(10.), px(10.)));
+                    window.paint_quad(fill(over, blue()));
+                });
+            })
+        });
+        last_frame(cx, window, |scene| {
+            assert_eq!(scene.groups.len(), 1, "the frame draws the group");
+            assert_eq!(scene.groups[0].opacity, 0.5);
+            assert!(
+                scene.polychrome_sprites.iter().any(|sprite| {
+                    crate::scene::decode_effect_group(sprite.tile.texture_id).is_some()
+                }),
+                "and composites it"
+            );
+        });
+    }
+
+    #[crate::test]
+    fn a_path_in_a_rounded_clip_keeps_the_layer(cx: &mut TestAppContext) {
+        if !crate::fast::layers::COMPILED {
+            return;
+        }
+        let window = scroll_composited(cx, || {
+            div()
+                .pt(px(120.))
+                .child(
+                    div()
+                        .w(px(60.))
+                        .h(px(30.))
+                        .rounded(px(10.))
+                        .overflow_hidden()
+                        .overflow_clips_corners()
+                        .child(
+                            canvas(
+                                |_, _, _| {},
+                                |bounds, _, window, _| {
+                                    let mut path = Path::new(bounds.origin);
+                                    path.line_to(bounds.top_right());
+                                    path.line_to(point(bounds.origin.x, bounds.bottom()));
+                                    window.paint_path(path, red());
+                                },
+                            )
+                            .size_full(),
+                        ),
+                )
+                .into_any_element()
+        });
+        last_frame(cx, window, |scene| {
+            // What a rounded clip holds is compiled into a scene of its own.
+            let paths = scene
+                .layers
+                .frames
+                .iter()
+                .filter(|frame| frame.tile_size == 0)
+                .flat_map(|frame| frame.content.operations())
+                .filter(|operation| {
+                    matches!(operation, PaintOperation::Primitive(Primitive::Path(_)))
+                })
+                .count();
+            assert_eq!(paths, 1, "the path is in the frame, clipped");
+        });
+    }
+}
+
+/// Hitboxes under a transform stay where their content shows while a layer
+/// composites it, as they are in a frame painted without a layer.
+mod turned_hitboxes {
+    use super::decisions::{LayerPage, page, scroll};
+    use super::invalidation::{draw, with_window};
+    use crate::{
+        AnyElement, Bounds, HitboxBehavior, IntoElement, ParentElement as _, Pixels, Radians,
+        Styled as _, TestAppContext, TransformationMatrix, Window, WindowHandle, canvas, div,
+        point, px, size,
+    };
+    use std::{collections::BTreeMap, rc::Rc};
+
+    /// The probes are 30 px high, and told apart by their widths.
+    const PROBE_HEIGHT: f32 = 30.;
+    const SCALED: f32 = 60.;
+    const TURNED: f32 = 61.;
+    const PLAIN: f32 = 62.;
+    const TURNED_IN_CLIP: f32 = 63.;
+
+    fn probe(width: f32, matrix: TransformationMatrix) -> impl IntoElement {
+        canvas(
+            move |bounds, window, _| {
+                window.with_transformation_about(bounds.center(), matrix, |window| {
+                    window.insert_hitbox(bounds, HitboxBehavior::Normal);
+                });
+            },
+            |_, _, _, _| {},
+        )
+        .w(px(width))
+        .h(px(PROBE_HEIGHT))
+    }
+
+    /// Every kind of probe, repeated down the content.
+    fn probes() -> AnyElement {
+        let unit = TransformationMatrix::unit;
+        let scaled = unit().scale(size(1.3, 1.3));
+        let turned = unit().rotate(Radians(std::f32::consts::FRAC_PI_6));
+        let at = |top: f32| div().absolute().top(px(top));
+        let mut content = div().relative().h(px(520.));
+        for group in 0..3 {
+            let top = 70. + 150. * group as f32;
+            content = content
+                .child(at(top).left(px(20.)).child(probe(SCALED, scaled)))
+                .child(at(top + 40.).left(px(110.)).child(probe(TURNED, turned)))
+                .child(at(top + 80.).left(px(20.)).child(probe(PLAIN, unit())))
+                .child(
+                    at(top + 80.).left(px(120.)).child(
+                        div()
+                            .w(px(40.))
+                            .h(px(PROBE_HEIGHT))
+                            .overflow_hidden()
+                            .child(probe(TURNED_IN_CLIP, turned)),
+                    ),
+                );
+        }
+        content.into_any_element()
+    }
+
+    /// Which probe widths are hit at each point of a grid reaching past the
+    /// scroll container's 200 × 100 px viewport, and, of each probe hit that
+    /// is not turned, what may be hit, in its own space, in tenths of a pixel.
+    /// A turned probe's content mask is only the box around its clips, which
+    /// its screen clips cut to shape.
+    #[derive(Debug, Default, PartialEq)]
+    struct Hits {
+        points: BTreeMap<(u32, u32), Vec<u32>>,
+        areas: BTreeMap<u32, Vec<[i32; 4]>>,
+    }
+
+    fn hits(window: &mut Window) -> Hits {
+        let frame = &window.rendered_frame;
+        let mut hits = Hits::default();
+        let tenths = |value: Pixels| (value.0 * 10.).round() as i32;
+        for y in 0..70 {
+            for x in 0..67 {
+                let position = point(px(x as f32 * 3. + 0.37), px(y as f32 * 2. + 0.37));
+                for id in frame.hit_test(position).ids {
+                    let hitbox = frame
+                        .hitboxes
+                        .iter()
+                        .find(|hitbox| hitbox.id == id)
+                        .expect("a hit hitbox is in the frame");
+                    if hitbox.bounds.size.height != px(PROBE_HEIGHT) {
+                        continue;
+                    }
+                    let width = hitbox.bounds.size.width.0 as u32;
+                    hits.points.entry((x, y)).or_default().push(width);
+                    if width != SCALED as u32 && width != PLAIN as u32 {
+                        continue;
+                    }
+                    let area: Bounds<Pixels> = hitbox.bounds.intersect(&hitbox.content_mask.bounds);
+                    let area = [
+                        tenths(area.origin.x),
+                        tenths(area.origin.y),
+                        tenths(area.size.width),
+                        tenths(area.size.height),
+                    ];
+                    let areas = hits.areas.entry(width).or_default();
+                    if !areas.contains(&area) {
+                        areas.push(area);
+                    }
+                }
+            }
+        }
+        hits
+    }
+
+    fn open(cx: &mut TestAppContext, layers: bool) -> WindowHandle<LayerPage> {
+        let handle = page(cx, false);
+        with_window(cx, handle.into(), |window, _| {
+            window.set_scroll_layers(layers)
+        });
+        handle
+            .update(cx, |page, _, cx| {
+                page.extra = Some(Rc::new(probes));
+                cx.notify();
+            })
+            .unwrap();
+        draw(cx, handle.into());
+        scroll(cx, handle.into(), -20.);
+        scroll(cx, handle.into(), -20.);
+        handle
+    }
+
+    #[crate::test]
+    fn transformed_hitboxes_scroll_with_their_content(cx: &mut TestAppContext) {
+        if !crate::fast::layers::COMPILED {
+            return;
+        }
+        let layered = open(cx, true);
+        let plain = open(cx, false);
+        with_window(cx, layered.into(), |window, _| window.reset_layout_stats());
+        let mut hit = std::collections::BTreeSet::new();
+        for step in 1..=26 {
+            scroll(cx, layered.into(), -10.);
+            scroll(cx, plain.into(), -10.);
+            let composited = with_window(cx, layered.into(), |window, _| hits(window));
+            let expected = with_window(cx, plain.into(), |window, _| hits(window));
+            hit.extend(expected.points.values().flatten().copied());
+            assert!(
+                expected.points.keys().all(|(_, y)| *y < 50),
+                "nothing is hit below the viewport"
+            );
+            assert_eq!(composited, expected, "after scrolling {} px", step * 10);
+        }
+        assert_eq!(hit.len(), 4, "every probe was hit: {hit:?}");
+        let stats = with_window(cx, layered.into(), |window, _| window.layout_stats());
+        assert!(
+            stats.layer_frames_composited >= 24 && stats.layers_demoted == 0,
+            "{} composited, {} repainted, {} demoted",
+            stats.layer_frames_composited,
+            stats.layer_frames_repainted,
+            stats.layers_demoted
+        );
     }
 }
