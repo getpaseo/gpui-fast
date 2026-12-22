@@ -951,6 +951,14 @@ unsafe fn create_gpui_surface(
     })
 }
 
+/// Releases idle GPU caches on the window's renderer and every GPUI surface.
+pub(crate) fn trim_idle_memory(state: &mut MacWindowState) {
+    state.renderer.trim_idle();
+    for surface in state.fast_composition.gpui_surfaces.values_mut() {
+        surface.renderer.trim_idle();
+    }
+}
+
 /// Sets whether the window's renderer and every surface's present their
 /// drawables in a Core Animation transaction, as they do while AppKit waits
 /// for the window to draw.

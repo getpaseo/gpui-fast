@@ -11,8 +11,8 @@ use objc2::{rc::Retained, runtime::ProtocolObject};
 use objc2_core_foundation::CFRetained;
 use objc2_core_video::CVMetalTexture;
 use objc2_metal::{
-    MTLClearColor, MTLCommandBuffer, MTLCommandEncoder, MTLCommandQueue, MTLDevice,
-    MTLRenderCommandEncoder, MTLResourceOptions, MTLTexture,
+    MTLClearColor, MTLCommandBuffer, MTLCommandEncoder, MTLDevice, MTLRenderCommandEncoder,
+    MTLResourceOptions, MTLTexture,
 };
 
 use crate::metal_renderer::{
@@ -101,14 +101,28 @@ fn bind(
     }
 }
 
-pub(crate) fn raster_nested_tiles(renderer: &mut MetalRenderer, scene: &Scene) {
+pub(crate) fn raster_nested_tiles(
+    renderer: &mut MetalRenderer,
+    scene: &Scene,
+    command_buffer: &ProtocolObject<dyn MTLCommandBuffer>,
+    writer: &mut InstanceBufferWriter,
+    surface_textures: &mut Vec<CFRetained<CVMetalTexture>>,
+) -> bool {
+    let mut rasterized = false;
     for sprite in &scene.polychrome_sprites {
         if let Some(frame) = group(scene, sprite.tile.texture_id)
             && let Some(child) = frame.content.scene()
         {
-            crate::fast::layers::raster::rasterize_tiles(renderer, child);
+            rasterized |= crate::fast::layers::raster::rasterize_tiles(
+                renderer,
+                child,
+                command_buffer,
+                writer,
+                surface_textures,
+            );
         }
     }
+    rasterized
 }
 
 pub(crate) fn draw(
@@ -118,18 +132,16 @@ pub(crate) fn draw(
     writer: &mut InstanceBufferWriter,
     texture: &ProtocolObject<dyn MTLTexture>,
     viewport: Size<DevicePixels>,
+    command_buffer: &ProtocolObject<dyn MTLCommandBuffer>,
     surface_textures: &mut Vec<CFRetained<CVMetalTexture>>,
-) -> Result<Retained<ProtocolObject<dyn MTLCommandBuffer>>> {
-    let queue = renderer.command_queue.clone();
-    let command_buffer = queue.commandBuffer().context("creating command buffer")?;
-    crate::fast::dynamic_textures::encode_uploads(&command_buffer);
+) -> Result<()> {
     let alpha = if renderer.opaque && !crate::fast::effects::in_group_pass() {
         1.
     } else {
         0.
     };
     let encoder = new_command_encoder_for_texture(
-        &command_buffer,
+        command_buffer,
         texture,
         viewport,
         Some(MTLClearColor {
@@ -146,13 +158,13 @@ pub(crate) fn draw(
         writer,
         texture,
         viewport,
-        &command_buffer,
+        command_buffer,
         &mut Vec::new(),
         surface_textures,
         encoder,
     )?
     .endEncoding();
-    Ok(command_buffer)
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]

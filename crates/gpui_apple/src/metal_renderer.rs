@@ -22,11 +22,11 @@ use objc2_metal::MTLCopyAllDevices;
 use objc2_metal::MTLRegion;
 use objc2_metal::{
     MTLBlendFactor, MTLBlendOperation, MTLBuffer, MTLClearColor, MTLCommandBuffer,
-    MTLCommandEncoder, MTLCommandQueue, MTLCreateSystemDefaultDevice, MTLDevice, MTLDrawable,
-    MTLGPUFamily, MTLLibrary, MTLLoadAction, MTLPixelFormat, MTLPrimitiveType,
-    MTLRenderCommandEncoder, MTLRenderPassDescriptor, MTLRenderPipelineDescriptor,
-    MTLRenderPipelineState, MTLResourceOptions, MTLStorageMode, MTLStoreAction, MTLTexture,
-    MTLTextureDescriptor, MTLTextureType, MTLTextureUsage, MTLViewport,
+    MTLCommandBufferStatus, MTLCommandEncoder, MTLCommandQueue, MTLCreateSystemDefaultDevice,
+    MTLDevice, MTLDrawable, MTLGPUFamily, MTLLibrary, MTLLoadAction, MTLPixelFormat,
+    MTLPrimitiveType, MTLRenderCommandEncoder, MTLRenderPassDescriptor,
+    MTLRenderPipelineDescriptor, MTLRenderPipelineState, MTLResourceOptions, MTLStorageMode,
+    MTLStoreAction, MTLTexture, MTLTextureDescriptor, MTLTextureType, MTLTextureUsage, MTLViewport,
 };
 use objc2_metal::{MTLBlitCommandEncoder, MTLOrigin, MTLSize};
 use objc2_quartz_core::{CAMetalDrawable, CAMetalLayer};
@@ -69,8 +69,10 @@ pub fn new_overlay_renderer(context: self::Context, base: &Renderer) -> Result<R
 
 pub struct InstanceBufferPool {
     pub(crate) buffer_size: usize,
-    buffers: Vec<InstanceBuffer>,
+    pub(crate) buffers: Vec<InstanceBuffer>,
     pub(crate) shrink: crate::fast::buffer_shrink::Shrink,
+    #[cfg(test)]
+    pub(crate) acquisitions: usize,
 }
 
 impl Default for InstanceBufferPool {
@@ -79,13 +81,15 @@ impl Default for InstanceBufferPool {
             buffer_size: 2 * 1024 * 1024,
             buffers: Vec::new(),
             shrink: Default::default(),
+            #[cfg(test)]
+            acquisitions: 0,
         }
     }
 }
 
 pub(crate) struct InstanceBuffer {
     metal_buffer: Retained<ProtocolObject<dyn MTLBuffer>>,
-    size: usize,
+    pub(crate) size: usize,
 }
 
 // SAFETY: Each buffer has one CPU writer and returns to the mutex-protected pool only after GPU completion.
@@ -102,6 +106,10 @@ impl InstanceBufferPool {
         device: &ProtocolObject<dyn MTLDevice>,
         unified_memory: bool,
     ) -> Result<InstanceBuffer> {
+        #[cfg(test)]
+        {
+            self.acquisitions += 1;
+        }
         if let Some(buffer) = self.buffers.pop() {
             return Ok(buffer);
         }
@@ -123,9 +131,7 @@ impl InstanceBufferPool {
     }
 
     pub(crate) fn release(&mut self, buffer: InstanceBuffer) {
-        if buffer.size == self.buffer_size {
-            self.buffers.push(buffer)
-        }
+        crate::fast::instance_buffers::release(self, buffer);
     }
 }
 
@@ -167,14 +173,14 @@ pub struct MetalRenderer {
     /// The textures of this frame's effect groups, by group id.
     pub(crate) effect_group_textures: HashMap<(u32, u8), Retained<ProtocolObject<dyn MTLTexture>>>,
     /// Group textures of earlier frames, kept to be drawn into again.
-    effect_texture_pool: Vec<Retained<ProtocolObject<dyn MTLTexture>>>,
+    pub(crate) effect_texture_pool: crate::fast::effects::EffectTexturePool,
     /// Counts of the effect-group work done since the renderer was made.
     pub effect_stats: gpui::EffectStats,
     /// A 1x1 texture bound where a draw has no backdrop.
     dummy_backdrop: Retained<ProtocolObject<dyn MTLTexture>>,
     /// What a blended sprite reads: a copy of the target made just before it.
     pub(crate) backdrop: Option<Retained<ProtocolObject<dyn MTLTexture>>>,
-    backdrop_cache: Option<Retained<ProtocolObject<dyn MTLTexture>>>,
+    pub(crate) backdrop_cache: Option<Retained<ProtocolObject<dyn MTLTexture>>>,
     pub(crate) fast_layers: crate::fast::layers::TileCache,
 }
 
@@ -511,7 +517,7 @@ impl MetalRenderer {
             #[cfg(any(test, feature = "bench-support", feature = "test-support"))]
             headless_render_target: None,
             effect_group_textures: HashMap::new(),
-            effect_texture_pool: Vec::new(),
+            effect_texture_pool: crate::fast::effects::EffectTexturePool::default(),
             effect_stats: gpui::EffectStats::default(),
             dummy_backdrop,
             backdrop: None,
@@ -548,6 +554,11 @@ impl MetalRenderer {
         }
         self.release_path_textures();
         crate::fast::layers::TileCache::clear(&mut self.fast_layers);
+        crate::fast::effects::release_caches(self);
+    }
+
+    pub fn trim_idle(&mut self) {
+        crate::fast::effects::trim_idle(self);
     }
 
     pub(crate) fn update_path_intermediate_textures(
@@ -740,17 +751,11 @@ impl MetalRenderer {
 
     /// Moves last frame's group textures back to the pool.
     pub(crate) fn recycle_group_textures(&mut self) {
-        for (_, texture) in self.effect_group_textures.drain() {
-            self.effect_texture_pool.push(texture);
-        }
-        // Keep the pool from growing without bound.
-        for texture in self
-            .effect_texture_pool
-            .drain(256.min(self.effect_texture_pool.len())..)
-        {
-            self.effect_stats
-                .texture_released((texture.width() * texture.height() * 4) as u64);
-        }
+        crate::fast::effects::EffectTexturePool::recycle(
+            &mut self.effect_texture_pool,
+            &mut self.effect_group_textures,
+            &mut self.effect_stats,
+        );
     }
 
     /// A transparent-clearable texture of `width` by `height`, from the pool
@@ -760,12 +765,12 @@ impl MetalRenderer {
         width: usize,
         height: usize,
     ) -> Result<Retained<ProtocolObject<dyn MTLTexture>>> {
-        if let Some(position) = self
-            .effect_texture_pool
-            .iter()
-            .position(|texture| texture.width() == width && texture.height() == height)
-        {
-            return Ok(self.effect_texture_pool.swap_remove(position));
+        if let Some(texture) = crate::fast::effects::EffectTexturePool::take(
+            &mut self.effect_texture_pool,
+            width,
+            height,
+        ) {
+            return Ok(texture);
         }
         self.effect_stats
             .texture_allocated((width * height * 4) as u64);
@@ -789,44 +794,68 @@ impl MetalRenderer {
         texture: &ProtocolObject<dyn MTLTexture>,
         viewport_size: Size<DevicePixels>,
     ) -> Result<Retained<ProtocolObject<dyn MTLCommandBuffer>>> {
-        self.prepare_path_textures(scene, viewport_size)?;
-        // Tiles first: groups composite them too. A group's own pass has no
-        // layers, and must not age the cache.
-        if !crate::fast::effects::in_group_pass() {
-            crate::fast::layers::raster::rasterize_tiles(self, scene);
-        }
-        crate::fast::effects::render_groups(self, scene, viewport_size)?;
         let mut writer = InstanceBufferWriter::new(
             &self.device,
             &self.instance_buffer_pool,
             self.is_unified_memory,
         )?;
-        let instance_bindings = write_instances(scene, &mut writer).with_context(|| {
-            format!(
-                "writing instance data: {} paths, {} shadows, {} quads, {} underlines, {} mono, {} poly, {} surfaces",
-                scene.paths.len(),
-                scene.shadows.len(),
-                scene.quads.len(),
-                scene.underlines.len(),
-                scene.monochrome_sprites.len(),
-                scene.polychrome_sprites.len(),
-                scene.surfaces.len(),
-            )
-        })?;
+        let command_queue = self.command_queue.clone();
+        let command_buffer = command_queue
+            .commandBuffer()
+            .context("creating command buffer")?;
+        crate::fast::dynamic_textures::encode_uploads(&command_buffer);
         let mut surface_textures = Vec::new();
-        let command_buffer = self.draw_primitives_to_texture(
-            scene,
-            &instance_bindings,
-            &mut writer,
-            texture,
-            viewport_size,
-            &mut surface_textures,
-        )?;
+        let mut rasterized_tiles = false;
+
+        let result = (|| -> Result<()> {
+            self.prepare_path_textures(scene, viewport_size)?;
+            // Tiles first: groups composite them too. A group's own pass has no
+            // layers, and must not age the cache.
+            if !crate::fast::effects::in_group_pass() {
+                rasterized_tiles = crate::fast::layers::raster::rasterize_tiles(
+                    self,
+                    scene,
+                    &command_buffer,
+                    &mut writer,
+                    &mut surface_textures,
+                );
+            }
+            crate::fast::effects::render_groups(
+                self,
+                scene,
+                viewport_size,
+                &command_buffer,
+                &mut writer,
+                &mut surface_textures,
+            )?;
+            self.encode_scene_to_texture(
+                scene,
+                &command_buffer,
+                &mut writer,
+                texture,
+                viewport_size,
+                &mut surface_textures,
+            )
+        })();
+
+        let instance_buffer = writer.finish();
+        if let Err(error) = result {
+            self.instance_buffer_pool.lock().release(instance_buffer);
+            return Err(error);
+        }
 
         let instance_buffer_pool = self.instance_buffer_pool.clone();
-        let frame_resources = Cell::new(Some((writer.finish(), surface_textures)));
+        let tiles_failed = rasterized_tiles.then(|| self.fast_layers.failure_flag());
+        let frame_resources = Cell::new(Some((instance_buffer, surface_textures)));
         let block = RcBlock::new(
-            move |_: ptr::NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
+            move |command_buffer: ptr::NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
+                if let Some(failed) = &tiles_failed {
+                    // SAFETY: Metal hands its completion handlers the command buffer that completed.
+                    let command_buffer = unsafe { command_buffer.as_ref() };
+                    if command_buffer.status() == MTLCommandBufferStatus::Error {
+                        failed.store(true, std::sync::atomic::Ordering::Release);
+                    }
+                }
                 if let Some((instance_buffer, _surface_textures)) = frame_resources.take() {
                     instance_buffer_pool.lock().release(instance_buffer);
                 }
@@ -839,6 +868,38 @@ impl MetalRenderer {
         }
 
         Ok(command_buffer)
+    }
+
+    pub(crate) fn encode_scene_to_texture(
+        &mut self,
+        scene: &Scene,
+        command_buffer: &ProtocolObject<dyn MTLCommandBuffer>,
+        writer: &mut InstanceBufferWriter,
+        texture: &ProtocolObject<dyn MTLTexture>,
+        viewport_size: Size<DevicePixels>,
+        surface_textures: &mut Vec<CFRetained<CVMetalTexture>>,
+    ) -> Result<()> {
+        let instance_bindings = write_instances(scene, writer).with_context(|| {
+            format!(
+                "writing instance data: {} paths, {} shadows, {} quads, {} underlines, {} mono, {} poly, {} surfaces",
+                scene.paths.len(),
+                scene.shadows.len(),
+                scene.quads.len(),
+                scene.underlines.len(),
+                scene.monochrome_sprites.len(),
+                scene.polychrome_sprites.len(),
+                scene.surfaces.len(),
+            )
+        })?;
+        self.draw_primitives_to_texture(
+            scene,
+            &instance_bindings,
+            writer,
+            texture,
+            viewport_size,
+            command_buffer,
+            surface_textures,
+        )
     }
 
     /// Renders the scene to a texture and returns the pixel data as an RGBA image.
@@ -994,24 +1055,21 @@ impl MetalRenderer {
         writer: &mut InstanceBufferWriter,
         texture: &ProtocolObject<dyn MTLTexture>,
         viewport_size: Size<DevicePixels>,
+        command_buffer: &ProtocolObject<dyn MTLCommandBuffer>,
         surface_textures: &mut Vec<CFRetained<CVMetalTexture>>,
-    ) -> Result<Retained<ProtocolObject<dyn MTLCommandBuffer>>> {
-        if let Some(command_buffer) = crate::fast::paths::draw_primitives_to_texture(
+    ) -> Result<()> {
+        if crate::fast::paths::draw_primitives_to_texture(
             self,
             scene,
             instance_bindings,
             writer,
             texture,
             viewport_size,
+            command_buffer,
             surface_textures,
         )? {
-            return Ok(command_buffer);
+            return Ok(());
         }
-        let command_queue = self.command_queue.clone();
-        let command_buffer = command_queue
-            .commandBuffer()
-            .context("creating command buffer")?;
-        crate::fast::dynamic_textures::encode_uploads(&command_buffer);
         let alpha = if self.opaque && !crate::fast::effects::in_group_pass() {
             1.
         } else {
@@ -1019,7 +1077,7 @@ impl MetalRenderer {
         };
 
         let mut command_encoder = new_command_encoder_for_texture(
-            &command_buffer,
+            command_buffer,
             texture,
             viewport_size,
             Some(MTLClearColor {
@@ -1046,11 +1104,11 @@ impl MetalRenderer {
                         paths,
                         writer,
                         viewport_size,
-                        &command_buffer,
+                        command_buffer,
                     )?;
 
                     command_encoder = new_command_encoder_for_texture(
-                        &command_buffer,
+                        command_buffer,
                         texture,
                         viewport_size,
                         None,
@@ -1084,9 +1142,9 @@ impl MetalRenderer {
                     self.destination_in = is_destination_in_batch(scene, &range);
                     if blended {
                         command_encoder.endEncoding();
-                        self.copy_backdrop(&command_buffer, texture)?;
+                        self.copy_backdrop(command_buffer, texture)?;
                         command_encoder = new_command_encoder_for_texture(
-                            &command_buffer,
+                            command_buffer,
                             texture,
                             viewport_size,
                             None,
@@ -1125,7 +1183,7 @@ impl MetalRenderer {
 
         command_encoder.endEncoding();
 
-        Ok(command_buffer)
+        Ok(())
     }
 
     pub(crate) fn draw_paths_to_intermediate(
@@ -2265,7 +2323,6 @@ mod tests {
         CVPixelBufferGetBytesPerRowOfPlane, CVPixelBufferLockBaseAddress, CVPixelBufferLockFlags,
         CVPixelBufferUnlockBaseAddress, kCVPixelBufferIOSurfacePropertiesKey,
     };
-    use objc2_metal::MTLCommandBufferStatus;
 
     #[test]
     fn path_intermediate_textures_are_reused_until_resize() -> Result<()> {

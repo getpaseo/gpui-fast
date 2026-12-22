@@ -23,12 +23,12 @@ use std::{mem, ops::Range, ptr};
 
 use anyhow::{Context as _, Result};
 use gpui::{Bounds, DevicePixels, PrimitiveBatch, ScaledPixels, Scene, Size};
-use objc2::{rc::Retained, runtime::ProtocolObject};
+use objc2::runtime::ProtocolObject;
 use objc2_core_foundation::CFRetained;
 use objc2_core_video::CVMetalTexture;
 use objc2_metal::{
-    MTLClearColor, MTLCommandBuffer, MTLCommandEncoder, MTLCommandQueue, MTLLoadAction,
-    MTLPrimitiveType, MTLRenderCommandEncoder, MTLRenderPassDescriptor, MTLStoreAction, MTLTexture,
+    MTLClearColor, MTLCommandBuffer, MTLCommandEncoder, MTLLoadAction, MTLPrimitiveType,
+    MTLRenderCommandEncoder, MTLRenderPassDescriptor, MTLStoreAction, MTLTexture,
 };
 
 use crate::metal_renderer::{
@@ -58,8 +58,8 @@ struct PathBatch {
 }
 
 /// Forwarded to by `MetalRenderer::draw_primitives_to_texture`. Encodes the
-/// frame and returns its command buffer, or returns `None` for upstream to
-/// encode a frame without paths, which has no pass to save.
+/// pass into `command_buffer` and returns `true`, or returns `false` for
+/// upstream to encode a scene without paths, which has no pass to save.
 pub(crate) fn draw_primitives_to_texture(
     renderer: &mut MetalRenderer,
     scene: &Scene,
@@ -67,32 +67,29 @@ pub(crate) fn draw_primitives_to_texture(
     writer: &mut InstanceBufferWriter,
     texture: &ProtocolObject<dyn MTLTexture>,
     viewport_size: Size<DevicePixels>,
+    command_buffer: &ProtocolObject<dyn MTLCommandBuffer>,
     surface_textures: &mut Vec<CFRetained<CVMetalTexture>>,
-) -> Result<Option<Retained<ProtocolObject<dyn MTLCommandBuffer>>>> {
+) -> Result<bool> {
     if crate::fast::rounded_clip::has_groups(scene) {
-        return crate::fast::rounded_clip::draw(
+        crate::fast::rounded_clip::draw(
             renderer,
             scene,
             instance_bindings,
             writer,
             texture,
             viewport_size,
+            command_buffer,
             surface_textures,
-        )
-        .map(Some);
+        )?;
+        return Ok(true);
     }
     if scene.paths.is_empty() {
-        return Ok(None);
+        return Ok(false);
     }
     let path_batches = plan_paths(scene);
     let origin = renderer.path_region().unwrap_or_default().origin;
     let vertices = write_vertices(scene, &path_batches, writer, origin)?;
 
-    let command_queue = renderer.command_queue.clone();
-    let command_buffer = command_queue
-        .commandBuffer()
-        .context("creating command buffer")?;
-    crate::fast::dynamic_textures::encode_uploads(&command_buffer);
     let alpha = if renderer.opaque && !crate::fast::effects::in_group_pass() {
         1.
     } else {
@@ -106,13 +103,13 @@ pub(crate) fn draw_primitives_to_texture(
             renderer,
             vertices.as_ref(),
             first.group.clone(),
-            &command_buffer,
+            command_buffer,
         )?,
         None => false,
     };
 
     let mut command_encoder = new_command_encoder_for_texture(
-        &command_buffer,
+        command_buffer,
         texture,
         viewport_size,
         Some(MTLClearColor {
@@ -145,10 +142,10 @@ pub(crate) fn draw_primitives_to_texture(
                         renderer,
                         vertices.as_ref(),
                         path_batch.group.clone(),
-                        &command_buffer,
+                        command_buffer,
                     )?;
                     command_encoder = new_command_encoder_for_texture(
-                        &command_buffer,
+                        command_buffer,
                         texture,
                         viewport_size,
                         None,
@@ -186,9 +183,9 @@ pub(crate) fn draw_primitives_to_texture(
                     crate::metal_renderer::is_destination_in_batch(scene, &range);
                 if blended {
                     command_encoder.endEncoding();
-                    renderer.copy_backdrop(&command_buffer, texture)?;
+                    renderer.copy_backdrop(command_buffer, texture)?;
                     command_encoder = new_command_encoder_for_texture(
-                        &command_buffer,
+                        command_buffer,
                         texture,
                         viewport_size,
                         None,
@@ -227,7 +224,7 @@ pub(crate) fn draw_primitives_to_texture(
 
     command_encoder.endEncoding();
 
-    Ok(Some(command_buffer))
+    Ok(true)
 }
 
 /// Lays out every path batch's rasterization vertices, in the order of the

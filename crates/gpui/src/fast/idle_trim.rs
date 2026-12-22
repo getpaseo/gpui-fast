@@ -53,6 +53,9 @@ pub(crate) fn frame_drawn(window: &mut Window, cx: &mut App) {
     .detach();
 }
 
+/// Default no-op for platform windows that do not keep renderer-side idle caches.
+pub(crate) fn noop() {}
+
 /// Frees what only the next frame would use.
 fn release(window: &mut Window, cx: &mut App) {
     let frame = &mut window.next_frame;
@@ -73,4 +76,5 @@ fn release(window: &mut Window, cx: &mut App) {
     scene.subpixel_sprites = Vec::new();
     scene.polychrome_sprites = Vec::new();
     crate::fast::arena::release_idle(&mut cx.element_arena.borrow_mut());
+    window.platform_window.trim_idle_memory();
 }
