@@ -1,5 +1,6 @@
 //! An image given both a width and a height keeps that box, whatever shape the
-//! image is, so `object_fit` fits and crops inside it.
+//! image is, so `object_fit` fits and crops inside it. A percentage that
+//! resolves to nothing still takes that side from the image.
 
 use std::sync::Arc;
 
@@ -7,9 +8,9 @@ use image::{Frame, ImageBuffer, Rgba};
 use smallvec::SmallVec;
 
 use crate::{
-    Bounds, DevicePixels, ImageSource, Img, IntoElement as _, ObjectFit, ParentElement as _,
-    Pixels, PolychromeSprite, RenderImage, Styled as _, StyledImage as _, TestAppContext,
-    VisualTestContext, div, img, point, px, size,
+    AnyElement, AppContext as _, Bounds, Context, DevicePixels, ImageSource, Img, IntoElement,
+    ObjectFit, ParentElement as _, Pixels, PolychromeSprite, Render, RenderImage, Styled as _,
+    StyledImage as _, TestAppContext, VisualTestContext, Window, div, img, point, px, size,
 };
 
 fn image(width: u32, height: u32) -> Arc<RenderImage> {
@@ -25,13 +26,21 @@ fn paint_in_box(
     height: Pixels,
     element: Img,
 ) -> PolychromeSprite {
-    window.draw(point(px(0.), px(0.)), size(width, height), |_, _| {
+    paint(
+        window,
         div()
             .w(width)
             .h(height)
             .overflow_hidden()
             .child(element)
-            .into_any_element()
+            .into_any_element(),
+    )
+}
+
+/// Draws `tree` in a 1000px square window and returns the last sprite painted.
+fn paint(window: &mut VisualTestContext, tree: AnyElement) -> PolychromeSprite {
+    window.draw(point(px(0.), px(0.)), size(px(1000.), px(1000.)), |_, _| {
+        tree
     });
     window.update(|window, _| {
         window
@@ -42,6 +51,11 @@ fn paint_in_box(
             .copied()
             .expect("the image should paint a sprite")
     })
+}
+
+/// A 3:2 image drawn to fill its element, so the sprite is the element's box.
+fn photo() -> Img {
+    img(ImageSource::Render(image(1200, 800))).object_fit(ObjectFit::Fill)
 }
 
 fn assert_painted_at(
@@ -167,4 +181,98 @@ fn an_image_given_no_size_keeps_its_own(cx: &mut TestAppContext) {
     let sprite = paint_in_box(window, px(800.), px(320.), element);
 
     assert_painted_at(window, &sprite, 0., 0., 120., 80.);
+}
+
+#[gpui::test]
+fn full_size_in_a_parent_of_no_height_takes_its_height_from_the_image(cx: &mut TestAppContext) {
+    let window = cx.add_empty_window();
+    let tree = div().w(px(300.)).child(photo().size_full());
+
+    let sprite = paint(window, tree.into_any_element());
+
+    assert_painted_at(window, &sprite, 0., 0., 300., 200.);
+}
+
+#[gpui::test]
+fn full_height_of_a_parent_of_no_height_takes_it_from_the_image(cx: &mut TestAppContext) {
+    let window = cx.add_empty_window();
+    let tree = div().w(px(300.)).child(photo().w(px(300.)).h_full());
+
+    let sprite = paint(window, tree.into_any_element());
+
+    assert_painted_at(window, &sprite, 0., 0., 300., 200.);
+}
+
+#[gpui::test]
+fn full_width_of_a_parent_of_no_width_takes_it_from_the_image(cx: &mut TestAppContext) {
+    let window = cx.add_empty_window();
+    let shrink_to_fit = div().absolute().child(photo().w_full().h(px(100.)));
+    let tree = div().relative().size(px(500.)).child(shrink_to_fit);
+
+    let sprite = paint(window, tree.into_any_element());
+
+    assert_painted_at(window, &sprite, 0., 0., 150., 100.);
+}
+
+#[gpui::test]
+fn a_percentage_sized_image_still_shrinks_beside_a_sibling(cx: &mut TestAppContext) {
+    let window = cx.add_empty_window();
+    let sibling = div().w(px(100.)).flex_shrink_0();
+    let tree = div()
+        .flex()
+        .w(px(300.))
+        .h(px(200.))
+        .child(sibling)
+        .child(photo().size_full());
+
+    let sprite = paint(window, tree.into_any_element());
+
+    assert_painted_at(window, &sprite, 100., 0., 200., 200.);
+}
+
+#[gpui::test]
+fn a_percentage_sized_image_keeps_the_minimum_the_caller_set(cx: &mut TestAppContext) {
+    let window = cx.add_empty_window();
+    let tree = div()
+        .flex()
+        .w(px(100.))
+        .child(photo().size_full().min_w(px(300.)));
+
+    let sprite = paint(window, tree.into_any_element());
+
+    assert_painted_at(window, &sprite, 0., 0., 300., 200.);
+}
+
+struct PercentageImage;
+
+impl Render for PercentageImage {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div().w(px(300.)).child(photo().size_full())
+    }
+}
+
+#[gpui::test]
+fn a_percentage_sized_image_reuses_its_layout_nodes(cx: &mut TestAppContext) {
+    let window = cx.add_window(|_, _| PercentageImage);
+    let mut draw = || {
+        cx.update_window(window.into(), |_, window, cx| {
+            window.reset_layout_stats();
+            window.draw(cx).clear(cx);
+            window.layout_stats()
+        })
+        .unwrap()
+    };
+    draw();
+
+    let stats = draw();
+
+    assert_eq!(
+        (
+            stats.nodes_created,
+            stats.style_writes,
+            stats.children_writes
+        ),
+        (0, 0, 0)
+    );
+    assert!(stats.nodes_reused > 0);
 }

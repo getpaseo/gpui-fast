@@ -300,6 +300,7 @@ impl Element for Img {
                 cx,
                 |mut style, window, cx| {
                     let mut replacement_id = None;
+                    let mut fast_ratio_only_if_unresolved = false;
                     crate::fast::image_scaling::hint(
                         &self.source,
                         &style.size,
@@ -351,11 +352,8 @@ impl Element for Img {
 
                             let image_size = data.render_size(frame_index);
 
-                            if style.aspect_ratio.is_none()
-                                && !crate::fast::image_sizing::has_definite_size(&style.size)
-                            {
-                                style.aspect_ratio = Some(image_size.width / image_size.height);
-                            }
+                            fast_ratio_only_if_unresolved =
+                                crate::fast::image_sizing::supply_ratio(&mut style, image_size);
 
                             if let Length::Auto = style.size.width {
                                 style.size.width = match style.size.height {
@@ -428,7 +426,13 @@ impl Element for Img {
                         }
                     }
 
-                    window.request_layout(style, replacement_id, cx)
+                    crate::fast::image_sizing::request_layout(
+                        style,
+                        fast_ratio_only_if_unresolved,
+                        replacement_id,
+                        window,
+                        cx,
+                    )
                 },
             );
 
