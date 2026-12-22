@@ -10,6 +10,7 @@ mod em_metrics;
 mod font_smoothing;
 mod global_id;
 mod image_scaling;
+mod image_sizing;
 mod interactive_text;
 mod layers;
 mod layers_lists;

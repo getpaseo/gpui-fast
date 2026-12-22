@@ -30,6 +30,7 @@ pub(crate) mod global_id;
 pub(crate) mod glyphs;
 pub(crate) mod idle_trim;
 pub(crate) mod image_scaling;
+pub(crate) mod image_sizing;
 pub(crate) mod interactive_text;
 pub(crate) mod interactivity;
 pub(crate) mod layers;
