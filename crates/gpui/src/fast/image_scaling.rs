@@ -51,7 +51,7 @@ const REUSE_RATIO: f32 = 1.5;
 
 /// The bytes of variants, at 4 bytes a pixel, held before the least recently
 /// used ones that are not in use are released.
-const BUDGET: usize = 128 << 20;
+const BUDGET: usize = 32 << 20;
 
 /// A variant not shown for this long is released.
 pub(crate) const IDLE: Duration = Duration::from_secs(2);
@@ -1176,6 +1176,33 @@ mod tests {
         assert_eq!(registry.evict(idle).len(), 2);
         assert!(registry.entries.is_empty());
         assert_eq!(registry.bytes, 0);
+    }
+
+    #[test]
+    fn variant_budget_is_capped_at_32_mib() {
+        assert_eq!(BUDGET, 32 << 20);
+        let view = Some(EntityId::from(1u64));
+        let start = Instant::now();
+        let mut registry = Variants::default();
+        let sources: Vec<(ImageId, Source)> = (0..3)
+            .map(|index| {
+                (
+                    ImageId(3_000_000 + index),
+                    Source::Bytes(Arc::from(&b""[..])),
+                )
+            })
+            .collect();
+        let chunk = 16 << 20;
+        for (id, src) in &sources {
+            let wanted = device(2048, 2048);
+            registry.select(*id, src, wanted, view, start);
+            ready(&mut registry, (*id, wanted), chunk, start);
+        }
+        assert_eq!(registry.bytes, 48 << 20);
+        let later = start + RECENT + Duration::from_millis(100);
+        let released = registry.evict(later);
+        assert_eq!(released.len(), 1);
+        assert!(registry.bytes <= 32 << 20);
     }
 
     #[test]

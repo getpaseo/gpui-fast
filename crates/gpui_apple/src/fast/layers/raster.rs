@@ -8,26 +8,20 @@
 //! origin, so a tile holds exactly the pixels the content would have drawn
 //! over the same background in the window.
 //!
-//! The tiles are encoded in a command buffer of their own, committed before
-//! the frame's. Metal runs a queue's command buffers in the order they are
-//! committed and orders the frame's reads of the tile textures after these
-//! writes, and the frame's encoding stays upstream's.
+//! The tiles are encoded into the frame's shared command buffer ahead of
+//! effect groups and the main pass. Metal runs a command buffer's encoders in
+//! encoding order with automatic texture hazard tracking, so subsequent passes
+//! read the rasterized tile textures without committing a second command buffer.
 
-use std::cell::Cell;
-use std::ptr;
-
-use anyhow::{Context as _, Result};
-use block2::RcBlock;
+use anyhow::Result;
 use gpui::{
     DevicePixels, LayerKey, PrimitiveBatch, Rgba, Scene, TileCoord, decode_layer_tile, size,
 };
 use objc2::{Message as _, runtime::ProtocolObject};
 use objc2_core_foundation::CFRetained;
 use objc2_core_video::CVMetalTexture;
-use objc2_foundation::NSString;
 use objc2_metal::{
-    MTLClearColor, MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder, MTLCommandQueue,
-    MTLPixelFormat, MTLRenderCommandEncoder,
+    MTLClearColor, MTLCommandBuffer, MTLCommandEncoder, MTLPixelFormat, MTLRenderCommandEncoder,
 };
 
 use crate::metal_renderer::{
@@ -39,10 +33,24 @@ use crate::metal_renderer::{
 const TILE_FORMAT: MTLPixelFormat = MTLPixelFormat::BGRA8Unorm;
 
 /// Forwarded to by `MetalRenderer::render_frame` before it encodes `scene`:
-/// rasterizes the layer tiles `scene` needs that the cache lacks, and notes
-/// the tiles it composites for `composite::draw_tiles`.
-pub(crate) fn rasterize_tiles(renderer: &mut MetalRenderer, scene: &Scene) {
-    crate::fast::rounded_clip::raster_nested_tiles(renderer, scene);
+/// rasterizes the layer tiles `scene` needs that the cache lacks onto the
+/// frame's shared `command_buffer` and `writer`, and notes the tiles it
+/// composites for `composite::draw_tiles`. Returns whether any tiles were
+/// encoded onto `command_buffer`.
+pub(crate) fn rasterize_tiles(
+    renderer: &mut MetalRenderer,
+    scene: &Scene,
+    command_buffer: &ProtocolObject<dyn MTLCommandBuffer>,
+    writer: &mut InstanceBufferWriter,
+    surface_textures: &mut Vec<CFRetained<CVMetalTexture>>,
+) -> bool {
+    let mut rasterized = crate::fast::rounded_clip::raster_nested_tiles(
+        renderer,
+        scene,
+        command_buffer,
+        writer,
+        surface_textures,
+    );
     let cache = &mut renderer.fast_layers;
     if let Some(layer) = &renderer.layer {
         let size = layer.drawableSize();
@@ -54,15 +62,25 @@ pub(crate) fn rasterize_tiles(renderer: &mut MetalRenderer, scene: &Scene) {
     cache.note_composited(scene);
     let planned = cache.begin_frame(&scene.layers, composited_tiles(scene));
     if planned.is_empty() {
-        return;
+        return rasterized;
     }
     cache.prepare(&renderer.device, TILE_FORMAT, &scene.layers, &planned);
-    if let Err(error) = encode(renderer, scene, &planned) {
+    if let Err(error) = encode(
+        renderer,
+        scene,
+        &planned,
+        command_buffer,
+        writer,
+        surface_textures,
+    ) {
         log::error!("failed to rasterize scroll layer tiles: {error:#}");
         // The tiles this frame was to rasterize were not.
         renderer.fast_layers.clear();
+    } else {
+        rasterized = true;
     }
     renderer.fast_layers.note_composited(scene);
+    rasterized
 }
 
 /// The layer tiles `scene` composites, in the order it lists them.
@@ -92,27 +110,16 @@ pub(crate) fn clear_color(background: Rgba) -> MTLClearColor {
     }
 }
 
-/// Encodes the passes that rasterize `planned` into their textures, in a
-/// command buffer of their own, and commits it.
+/// Encodes the passes that rasterize `planned` into their textures on the
+/// frame's shared `command_buffer` and `writer`.
 fn encode(
     renderer: &mut MetalRenderer,
     scene: &Scene,
     planned: &[(usize, TileCoord)],
+    command_buffer: &ProtocolObject<dyn MTLCommandBuffer>,
+    writer: &mut InstanceBufferWriter,
+    surface_textures: &mut Vec<CFRetained<CVMetalTexture>>,
 ) -> Result<()> {
-    let mut writer = InstanceBufferWriter::new(
-        &renderer.device,
-        &renderer.instance_buffer_pool,
-        renderer.is_unified_memory,
-    )?;
-    let command_queue = renderer.command_queue.clone();
-    let command_buffer = command_queue
-        .commandBuffer()
-        .context("creating command buffer")?;
-    crate::fast::dynamic_textures::encode_uploads(&command_buffer);
-    command_buffer.setLabel(Some(&NSString::from_str("scroll_layer_tiles")));
-
-    let mut surface_textures: Vec<CFRetained<CVMetalTexture>> = Vec::new();
-    let mut result = Ok(());
     for &(index, tile) in planned {
         let layer = &scene.layers.frames[index];
         let Some(texture) = renderer
@@ -128,91 +135,45 @@ fn encode(
             crate::fast::rounded_clip::draw_tile(
                 renderer,
                 &tile_scene,
-                &mut writer,
+                writer,
                 &texture,
                 size(
                     DevicePixels(layer.tile_size as i32),
                     DevicePixels(layer.tile_size as i32),
                 ),
-                &command_buffer,
+                command_buffer,
                 clear_color(layer.background),
-                &mut surface_textures,
+                surface_textures,
             )?;
             continue;
         }
-        let bindings = match write_instances(&tile_scene, &mut writer) {
-            Ok(bindings) => bindings,
-            Err(error) => {
-                result = Err(error);
-                break;
-            }
-        };
+        let bindings = write_instances(&tile_scene, writer)?;
         let viewport_size = size(
             DevicePixels(layer.tile_size as i32),
             DevicePixels(layer.tile_size as i32),
         );
-        let command_encoder = match new_command_encoder_for_texture(
-            &command_buffer,
+        let command_encoder = new_command_encoder_for_texture(
+            command_buffer,
             &texture,
             viewport_size,
             Some(clear_color(layer.background)),
-        ) {
-            Ok(command_encoder) => command_encoder,
-            Err(error) => {
-                result = Err(error);
-                break;
-            }
-        };
+        )?;
         let drawn = draw_tile_scene(
             renderer,
             &tile_scene,
             &bindings,
             viewport_size,
             &command_encoder,
-            &mut surface_textures,
+            surface_textures,
         );
         command_encoder.endEncoding();
-        if let Err(error) = drawn {
-            result = Err(error);
-            break;
-        }
+        drawn?;
         #[cfg(test)]
         {
             renderer.fast_layers.rasterized += 1;
         }
     }
 
-    let instance_buffer = writer.finish();
-    if let Err(error) = result {
-        renderer
-            .instance_buffer_pool
-            .lock()
-            .release(instance_buffer);
-        return Err(error);
-    }
-
-    let instance_buffer_pool = renderer.instance_buffer_pool.clone();
-    let failed = renderer.fast_layers.failure_flag();
-    let frame_resources = Cell::new(Some((instance_buffer, surface_textures)));
-    let block = RcBlock::new(
-        move |command_buffer: ptr::NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
-            // SAFETY: Metal hands its completion handlers the command buffer that completed.
-            let command_buffer = unsafe { command_buffer.as_ref() };
-            if command_buffer.status() == MTLCommandBufferStatus::Error {
-                failed.store(true, std::sync::atomic::Ordering::Release);
-            }
-            if let Some((instance_buffer, _surface_textures)) = frame_resources.take() {
-                instance_buffer_pool.lock().release(instance_buffer);
-            }
-        },
-    );
-    // SAFETY: Metal copies the live block and invokes it once after these tiles
-    // complete. Its captures own the tiles' resources and use the pool mutex
-    // when returning the buffer, as upstream's `render_frame` does.
-    unsafe {
-        command_buffer.addCompletedHandler(RcBlock::as_ptr(&block));
-    }
-    command_buffer.commit();
     Ok(())
 }
 

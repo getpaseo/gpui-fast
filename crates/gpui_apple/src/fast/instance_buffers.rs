@@ -1,10 +1,27 @@
 //! Giving the instance buffers' memory back after a spike. See
 //! [`buffer_shrink`](super::buffer_shrink) for the policy.
 
-use crate::metal_renderer::InstanceBufferPool;
+use crate::metal_renderer::{InstanceBuffer, InstanceBufferPool};
 
 /// What the pool's buffers start as, and shrink no lower than.
 const INITIAL_SIZE: usize = 2 * 1024 * 1024;
+
+/// Maximum number of idle instance buffers kept in the pool (`<= 6 MiB` at
+/// `INITIAL_SIZE`), matching triple-buffered presentation.
+pub(crate) const MAX_POOLED_BUFFERS: usize = 3;
+
+/// Returns `buffer` to `pool` unless its size is stale or the pool is already
+/// at its retention cap; excess buffers are dropped immediately.
+pub(crate) fn release(pool: &mut InstanceBufferPool, buffer: InstanceBuffer) {
+    if buffer.size == pool.buffer_size && pool.buffers.len() < MAX_POOLED_BUFFERS {
+        pool.buffers.push(buffer);
+    }
+}
+
+/// Drops pooled idle instance buffers when the window has gone idle.
+pub(crate) fn trim_idle(pool: &mut InstanceBufferPool) {
+    pool.buffers.clear();
+}
 
 /// Records the bytes a drawn frame wrote and, when the buffers have been
 /// mostly idle for long enough, makes the pool hand out smaller ones. Buffers
@@ -53,6 +70,42 @@ mod tests {
         }
         scene.finish();
         scene
+    }
+
+    #[test]
+    fn instance_buffer_pool_caps_retained_buffers_at_three() {
+        let pool = Arc::new(Mutex::new(InstanceBufferPool::default()));
+        let renderer = MetalRenderer::new_headless(pool.clone()).unwrap();
+        let acquired: Vec<_> = (0..6)
+            .map(|_| {
+                pool.lock()
+                    .acquire(&renderer.device, renderer.is_unified_memory)
+                    .unwrap()
+            })
+            .collect();
+        for buffer in acquired {
+            pool.lock().release(buffer);
+        }
+        assert_eq!(pool.lock().buffers.len(), 3);
+    }
+
+    #[test]
+    fn instance_buffer_pool_trims_on_idle() {
+        let pool = Arc::new(Mutex::new(InstanceBufferPool::default()));
+        let mut renderer = MetalRenderer::new_headless(pool.clone()).unwrap();
+        let acquired: Vec<_> = (0..3)
+            .map(|_| {
+                pool.lock()
+                    .acquire(&renderer.device, renderer.is_unified_memory)
+                    .unwrap()
+            })
+            .collect();
+        for buffer in acquired {
+            pool.lock().release(buffer);
+        }
+        assert_eq!(pool.lock().buffers.len(), 3);
+        renderer.trim_idle();
+        assert_eq!(pool.lock().buffers.len(), 0);
     }
 
     #[test]

@@ -1016,6 +1016,10 @@ impl PlatformWindow for IosWindow {
         false
     }
 
+    fn trim_idle_memory(&self) {
+        self.renderer.lock().trim_idle();
+    }
+
     fn gpu_specs(&self) -> Option<GpuSpecs> {
         None
     }

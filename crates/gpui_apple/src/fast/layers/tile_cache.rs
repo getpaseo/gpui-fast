@@ -372,6 +372,16 @@ impl TileCache {
         self.composited.clear();
     }
 
+    /// Releases spare pooled tile textures, stale tiles, and offscreen tiles
+    /// not composited on the latest frame when the window goes idle.
+    pub(crate) fn trim_idle(&mut self) {
+        self.pool.clear();
+        let frame = self.frame;
+        self.tiles
+            .retain(|_, tile| tile.valid && tile.last_used == frame);
+        self.layers.retain(|_, seen| seen.last_frame == frame);
+    }
+
     /// Fits the cache in its budget and gives every tile in `planned` a
     /// texture of `format`.
     pub(crate) fn prepare(

@@ -2211,6 +2211,10 @@ impl PlatformWindow for MacWindow {
         }
     }
 
+    fn trim_idle_memory(&self) {
+        crate::fast::composition::trim_idle_memory(&mut self.0.lock());
+    }
+
     fn frame_waker(&self) -> Option<Rc<dyn Fn()>> {
         let view_link = Rc::downgrade(self.2.as_ref()?);
         Some(Rc::new(move || {

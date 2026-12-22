@@ -1136,6 +1136,55 @@ fn a_blurred_group_inside_a_rounded_clip_matches_the_group_alone(cx: &mut gpui::
     );
 }
 
+#[test]
+fn tile_cache_trim_idle_releases_offscreen_tiles_and_keeps_visible() {
+    let Some(mut harness) = Harness::new() else {
+        return;
+    };
+    let window = Window {
+        size: device_size(512, 512),
+        viewport: sp(0., 0., 512., 512.),
+    };
+    let key = LayerKey(77);
+    let top_tiles = [coord(0, 0), coord(0, 1)];
+    let bottom_tiles = [coord(0, 4), coord(0, 5)];
+    let first = composited(
+        &window,
+        layer_frame(key, 1, Scene::default(), &top_tiles),
+        &top_tiles,
+        (0., 0.),
+        false,
+    );
+    harness.render(&first, window.size);
+    let second = composited(
+        &window,
+        layer_frame(key, 1, Scene::default(), &bottom_tiles),
+        &bottom_tiles,
+        (0., -((4 * TILE) as f32)),
+        false,
+    );
+    harness.render(&second, window.size);
+    assert!(harness.cache().holds(key, coord(0, 0)));
+    assert!(harness.cache().holds(key, coord(0, 4)));
+
+    harness.renderer.trim_idle();
+    assert!(
+        !harness.cache().holds(key, coord(0, 0)),
+        "offscreen tiles not used on the latest frame should be dropped on idle"
+    );
+    assert!(
+        harness.cache().holds(key, coord(0, 4)),
+        "tiles visible on the latest frame stay cached across idle"
+    );
+
+    // After a frame without layers, idle trim releases the remaining tiles too.
+    let mut plain = Scene::default();
+    plain.finish();
+    harness.render(&plain, window.size);
+    harness.renderer.trim_idle();
+    assert!(harness.cache().is_empty());
+}
+
 /// `cargo test -p gpui_apple tile_memory_after_a_long_scroll --release -- --ignored --nocapture`
 #[test]
 #[ignore = "a measurement, not a check"]
