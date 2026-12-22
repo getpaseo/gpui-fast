@@ -351,7 +351,9 @@ impl Element for Img {
 
                             let image_size = data.render_size(frame_index);
 
-                            if style.aspect_ratio.is_none() {
+                            if style.aspect_ratio.is_none()
+                                && !crate::fast::image_sizing::has_definite_size(&style.size)
+                            {
                                 style.aspect_ratio = Some(image_size.width / image_size.height);
                             }
 
