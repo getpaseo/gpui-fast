@@ -178,6 +178,10 @@ unchanged, and a new entry needs as good a reason.
 - `gpui_apple`'s `DisplayLinkFrames` has a hidden `fast_tick` method
   (`fast/display_link_timing.rs`), the link's timestamps, which
   `gpui_macos` resamples scrolling against.
+- `RenderImage::memory_bytes` (`fast/image_scaling.rs`) is the image data an
+  image holds in memory. A large image is kept encoded while `size()` stays
+  that of its source, so a caller budgeting an image cache cannot work it out
+  from upstream's API.
 - `crates/gpui/Cargo.toml` names this repository and sets `publish = false`.
 - Window composition, the API of
   [zed#62379](https://github.com/zed-industries/zed/pull/62379), which

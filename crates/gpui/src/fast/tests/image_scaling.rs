@@ -4,8 +4,8 @@
 
 use crate::{
     AppContext as _, Bounds, Context, DevicePixels, Entity, ImageSource, IntoElement,
-    ParentElement as _, Render, RenderImageParams, RetainAllImageCache, Styled as _,
-    TestAppContext, VisualTestContext, Window, div, img, px,
+    ParentElement as _, Render, RenderImage, RenderImageParams, Resource, RetainAllImageCache,
+    Styled as _, TestAppContext, VisualTestContext, Window, div, img, px, size,
 };
 
 fn big_image_on_disk(name: &str) -> std::path::PathBuf {
@@ -18,6 +18,35 @@ fn big_image_on_disk(name: &str) -> std::path::PathBuf {
     });
     image.save(&path).unwrap();
     path
+}
+
+#[test]
+fn an_eager_image_charges_the_pixels_of_every_frame() {
+    let frame = || image::Frame::new(image::RgbaImage::new(40, 30));
+    let still = RenderImage::new(vec![frame()]);
+    assert_eq!(still.memory_bytes(), 40 * 30 * 4);
+    let animated = RenderImage::new(vec![frame(), frame(), frame()]);
+    assert_eq!(animated.memory_bytes(), 3 * 40 * 30 * 4);
+}
+
+#[test]
+fn a_lazy_image_charges_only_the_encoded_bytes_it_keeps() {
+    let path = big_image_on_disk("memory");
+    let encoded = std::fs::read(&path).unwrap();
+    let source_size = size(DevicePixels(1600), DevicePixels(1200));
+    let resource = Resource::Embedded("memory-bytes".into());
+
+    let from_bytes = crate::fast::image_scaling::lazy_image(&encoded, None, &resource).unwrap();
+    assert_eq!(from_bytes.size(0), source_size);
+    assert_eq!(from_bytes.memory_bytes(), encoded.len());
+    assert!(from_bytes.memory_bytes() < 1600 * 1200 * 4 / 10);
+
+    // Loaded from a file, it keeps the path and reads the file again to decode.
+    let from_file =
+        crate::fast::image_scaling::lazy_image(&encoded, Some(&path), &resource).unwrap();
+    assert_eq!(from_file.size(0), source_size);
+    assert_eq!(from_file.memory_bytes(), 0);
+    std::fs::remove_file(path).ok();
 }
 
 struct Photo {
