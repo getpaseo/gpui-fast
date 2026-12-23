@@ -97,6 +97,38 @@ pub(crate) fn frame_count(lazy: &Option<Lazy>, frames: usize) -> usize {
     if lazy.is_some() { 1 } else { frames }
 }
 
+impl RenderImage {
+    /// The bytes of image data this image holds in memory, for callers that
+    /// budget an image cache. Not `size()` times 4: a large still image is
+    /// kept encoded, and `size()` is still that of its source.
+    ///
+    /// - A decoded image: the pixels of all its frames.
+    /// - A large image loaded from bytes: those encoded bytes.
+    /// - A large image loaded from a file: 0, as it keeps only the path.
+    ///
+    /// The variants decoded to show a large image are not counted: they are
+    /// held and released under a budget of their own.
+    pub fn memory_bytes(&self) -> usize {
+        match &self.fast_lazy {
+            Some(Lazy::Source {
+                source: Source::Bytes(bytes),
+                ..
+            }) => bytes.len(),
+            Some(
+                Lazy::Source {
+                    source: Source::Path(_),
+                    ..
+                }
+                | Lazy::Released { .. },
+            ) => 0,
+            None => (0..self.frame_count())
+                .filter_map(|frame| self.as_bytes(frame))
+                .map(<[u8]>::len)
+                .sum(),
+        }
+    }
+}
+
 /// Reads the dimensions of an encoded still image, as it is shown (rotated by
 /// its orientation), without decoding it. `None` for formats that can be
 /// animated or are not rasters.
