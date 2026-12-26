@@ -7,6 +7,7 @@ mod dependencies;
 mod dispatch;
 mod dynamic_textures;
 mod em_metrics;
+mod file_drag;
 mod font_smoothing;
 mod global_id;
 mod image_scaling;
