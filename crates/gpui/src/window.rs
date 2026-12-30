@@ -749,7 +749,7 @@ pub(crate) struct CursorStyleRequest {
 
 #[derive(Default, Eq, PartialEq)]
 pub(crate) struct HitTest {
-    pub(crate) ids: SmallVec<[HitboxId; 8]>,
+    pub(crate) ids: crate::fast::hit_test::HitTestIds,
     pub(crate) hover_hitbox_count: usize,
 }
 
@@ -1236,38 +1236,8 @@ impl Frame {
     }
 
     pub(crate) fn hit_test(&self, position: Point<Pixels>) -> HitTest {
-        if let Some(hit_test) = crate::fast::composition::hit_test(self, position) {
-            return hit_test;
-        }
-        let mut set_hover_hitbox_count = false;
         let mut hit_test = HitTest::default();
-        for hitbox in self.hitboxes.iter().rev() {
-            let bounds = hitbox.bounds.intersect(&hitbox.content_mask.bounds);
-            let local = match self.hitbox_transforms.get(&hitbox.id) {
-                None => position,
-                Some(placement) => {
-                    let Some(local) = placement.local_position(position) else {
-                        continue;
-                    };
-                    local
-                }
-            };
-            if bounds.contains(&local) {
-                hit_test.ids.push(hitbox.id);
-                if !set_hover_hitbox_count
-                    && hitbox.behavior == HitboxBehavior::BlockMouseExceptScroll
-                {
-                    hit_test.hover_hitbox_count = hit_test.ids.len();
-                    set_hover_hitbox_count = true;
-                }
-                if hitbox.behavior == HitboxBehavior::BlockMouse {
-                    break;
-                }
-            }
-        }
-        if !set_hover_hitbox_count {
-            hit_test.hover_hitbox_count = hit_test.ids.len();
-        }
+        crate::fast::hit_test::hit_test_into(self, position, &mut hit_test);
         hit_test
     }
 
@@ -4241,7 +4211,11 @@ impl Window {
 
         crate::fast::stats::FramePhaseTimes::end_prepaint(&mut self.fast_layout.phase_times);
         crate::fast::composition::finish_input(self);
-        self.mouse_hit_test = self.next_frame.hit_test(self.mouse_position);
+        crate::fast::hit_test::hit_test_into(
+            &self.next_frame,
+            self.mouse_position,
+            &mut self.mouse_hit_test,
+        );
 
         // Now actually paint the elements.
         #[cfg(feature = "profiler")]
@@ -6804,7 +6778,12 @@ impl Window {
     }
 
     fn dispatch_mouse_event(&mut self, event: &dyn Any, cx: &mut App) {
-        self.mouse_hit_test = self.rendered_frame.hit_test(self.mouse_position());
+        let fast_mouse_position = self.mouse_position();
+        crate::fast::hit_test::hit_test_into(
+            &self.rendered_frame,
+            fast_mouse_position,
+            &mut self.mouse_hit_test,
+        );
 
         #[cfg(any(feature = "inspector", debug_assertions))]
         if self.is_inspector_picking(cx) {

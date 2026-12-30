@@ -349,17 +349,24 @@ fn partition(
         return None;
     }
     // Every primitive in the order the renderer draws them: by draw order,
-    // then by kind, then as inserted.
-    let mut sequence: Vec<((u32, u8, usize), &Primitive)> = operations
-        .iter()
-        .enumerate()
-        .filter_map(|(ix, operation)| match operation {
-            PaintOperation::Primitive(primitive) => {
-                Some(((draw_order(primitive), rank(primitive), ix), primitive))
+    // then by kind, then as inserted. Primitives inside a rounded clip are
+    // drawn atomically through its compositing PolychromeSprite (rank 6) in
+    // paint order.
+    let mut clip_depth = 0usize;
+    let mut sequence: Vec<((u32, u8, usize), &Primitive)> = Vec::new();
+    for (ix, operation) in operations.iter().enumerate() {
+        match operation {
+            PaintOperation::FastRoundedClip(ClipOperation::Begin(_)) => clip_depth += 1,
+            PaintOperation::FastRoundedClip(ClipOperation::End) => {
+                clip_depth = clip_depth.saturating_sub(1);
             }
-            _ => None,
-        })
-        .collect();
+            PaintOperation::Primitive(primitive) => {
+                let effective_rank = if clip_depth > 0 { 6 } else { rank(primitive) };
+                sequence.push(((draw_order(primitive), effective_rank, ix), primitive));
+            }
+            _ => {}
+        }
+    }
     sequence.sort_unstable_by_key(|(key, _)| *key);
     let mut in_overlay = vec![false; operations.len()];
     let mut reaches: Vec<Bounds<ScaledPixels>> = Vec::new();
@@ -442,4 +449,120 @@ pub(crate) fn lift(content: Scene) -> (Scene, Rc<Overlay>) {
         groups: content.groups,
     };
     (rest, Rc::new(overlay))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{lifted, partition, primitives, reach};
+    use crate::{
+        Background, Bounds, ClipMask, Corners, Path, Quad, ScaledPixels, Scene,
+        TransformationMatrix,
+        fast::rounded_clip::{ClipOperation, Shape, record},
+        point, px, size,
+    };
+
+    fn rect(x: f32, y: f32, w: f32, h: f32) -> Bounds<ScaledPixels> {
+        Bounds {
+            origin: point(ScaledPixels(x), ScaledPixels(y)),
+            size: size(ScaledPixels(w), ScaledPixels(h)),
+        }
+    }
+
+    fn clip_shape(bounds: Bounds<ScaledPixels>, radius: f32) -> Shape {
+        let r = size(ScaledPixels(radius), ScaledPixels(radius));
+        Shape {
+            bounds,
+            radii: Corners {
+                top_left: r,
+                top_right: r,
+                bottom_right: r,
+                bottom_left: r,
+            },
+        }
+    }
+
+    fn quad(bounds: Bounds<ScaledPixels>) -> Quad {
+        Quad {
+            bounds,
+            content_mask: ClipMask::new(rect(0., 0., 1000., 1000.)),
+            ..Default::default()
+        }
+    }
+
+    fn triangle_path(x: f32, y: f32, w: f32, h: f32) -> Path<ScaledPixels> {
+        let mut path = Path::new(point(px(x), px(y)));
+        path.line_to(point(px(x + w), px(y)));
+        path.line_to(point(px(x), px(y + h)));
+        let mut scaled = path.scale(1.);
+        scaled.content_mask = ClipMask::new(rect(0., 0., 1000., 1000.));
+        scaled.color = Background::from(crate::red());
+        scaled
+    }
+
+    #[test]
+    fn partition_preserves_paint_order_for_lifted_and_non_lifted_primitives_in_rounded_clip() {
+        let mut scene = Scene::default();
+        let clip_bounds = rect(10., 10., 200., 100.);
+        let bg_before = rect(10., 10., 200., 100.);
+        let overlap_area = rect(20., 20., 40., 40.);
+        let disjoint_area = rect(120., 20., 40., 40.);
+        let transformed_area = rect(20., 70., 30., 20.);
+
+        // Background quad outside clip.
+        scene.insert_primitive(quad(bg_before));
+
+        // Rounded clip containing:
+        // 1. Non-lifted quad BEFORE path (stays in tiles)
+        // 2. Shared push_layer containing Path (lifted) followed by overlapping Quad (MUST lift!)
+        // 3. Disjoint non-lifted quad after Path (stays in tiles)
+        // 4. Transformed quad (lifted) followed by overlapping non-lifted quad (MUST lift!)
+        record(
+            &mut scene,
+            ClipOperation::Begin(clip_shape(clip_bounds, 12.)),
+        );
+        scene.insert_primitive(quad(overlap_area));
+        scene.push_layer(overlap_area);
+        scene.insert_primitive(triangle_path(20., 20., 40., 40.));
+        scene.insert_primitive(quad(overlap_area));
+        scene.pop_layer();
+        scene.insert_primitive(quad(disjoint_area));
+
+        let prev_tx = scene.push_transform(TransformationMatrix {
+            rotation_scale: [[1., 0.], [0., 1.]],
+            translation: [5., 0.],
+        });
+        scene.insert_primitive(quad(transformed_area));
+        scene.pop_transform(prev_tx);
+        scene.insert_primitive(quad(rect(25., 70., 30., 20.)));
+        record(&mut scene, ClipOperation::End);
+        scene.finish();
+
+        let (tiles, overlay) = partition(
+            &scene.paint_operations,
+            |primitive| reach(&scene.transforms, primitive),
+            lifted,
+        )
+        .expect("lifted primitives produce an overlay");
+
+        let tile_primitives: Vec<_> = primitives(&tiles).collect();
+        let overlay_primitives: Vec<_> = primitives(&overlay).collect();
+
+        // Tiles keep: outer bg_before, inner pre-path quad, inner disjoint quad (3 total).
+        assert_eq!(tile_primitives.len(), 3);
+        // Overlay lifts: Path, overlapping post-path quad, transformed quad, and quad overlapping transformed quad (4 total).
+        assert_eq!(overlay_primitives.len(), 4);
+        assert!(matches!(overlay_primitives[0], crate::Primitive::Path(_)));
+        assert!(matches!(
+            overlay_primitives[1],
+            crate::Primitive::Quad(q) if q.bounds == overlap_area
+        ));
+        assert!(matches!(
+            overlay_primitives[2],
+            crate::Primitive::Quad(q) if q.bounds == transformed_area
+        ));
+        assert!(matches!(
+            overlay_primitives[3],
+            crate::Primitive::Quad(q) if q.bounds == rect(25., 70., 30., 20.)
+        ));
+    }
 }

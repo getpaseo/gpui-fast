@@ -199,6 +199,10 @@ pub(crate) struct Scope {
 pub(crate) struct SceneClips {
     pub(crate) scopes: Vec<Scope>,
     active: Vec<usize>,
+    /// Number of `StartLayer` operations pushed while `active` is non-empty,
+    /// so `pop_layer` only skips popping `Scene::layer_stack` for layers that
+    /// were pushed inside a captured rounded clip.
+    captured_layers: usize,
     pub(crate) compiled: bool,
 }
 
@@ -221,9 +225,57 @@ impl SceneClips {
     }
 }
 
+pub(crate) fn is_capturing(scene: &Scene) -> bool {
+    !scene.fast_rounded_clip.active.is_empty()
+}
+
+/// Records a `StartLayer` while a rounded clip is capturing. Returns `true`
+/// when captured so the caller skips pushing onto `Scene::layer_stack`.
+pub(crate) fn capture_push_layer(scene: &mut Scene, bounds: Bounds<ScaledPixels>) -> bool {
+    if scene.fast_rounded_clip.active.is_empty() {
+        return false;
+    }
+    scene.fast_rounded_clip.captured_layers += 1;
+    scene
+        .paint_operations
+        .push(crate::scene::PaintOperation::StartLayer(bounds));
+    true
+}
+
+/// Records an `EndLayer` matching a layer pushed while capturing. Returns
+/// `true` when captured so the caller skips popping `Scene::layer_stack`.
+pub(crate) fn capture_pop_layer(scene: &mut Scene) -> bool {
+    if scene.fast_rounded_clip.captured_layers == 0 {
+        return false;
+    }
+    scene.fast_rounded_clip.captured_layers -= 1;
+    scene
+        .paint_operations
+        .push(crate::scene::PaintOperation::EndLayer);
+    true
+}
+
+/// Records `primitive` into `scene.paint_operations` while a rounded clip is
+/// capturing, zeroing its draw order so stale replayed orders cannot leak
+/// before `compile_range` stamps the compiled order.
+pub(crate) fn capture_primitive(
+    scene: &mut Scene,
+    mut primitive: crate::scene::Primitive,
+    group: u32,
+) {
+    if let crate::scene::Primitive::Path(path) = &mut primitive {
+        path.group = group;
+    }
+    crate::fast::rounded_clip_scene::set_primitive_order(&mut primitive, 0);
+    scene
+        .paint_operations
+        .push(crate::scene::PaintOperation::Primitive(primitive));
+}
+
 pub(crate) fn clear(scene: &mut Scene) {
     scene.fast_rounded_clip.scopes.clear();
     scene.fast_rounded_clip.active.clear();
+    scene.fast_rounded_clip.captured_layers = 0;
     scene.fast_rounded_clip.compiled = false;
 }
 
@@ -253,9 +305,10 @@ pub(crate) fn paint_children(
 pub(crate) fn record(scene: &mut Scene, operation: ClipOperation) {
     scene.fast_rounded_clip.compiled = false;
     let index = scene.len();
-    match operation {
+    let finished_outer = match operation {
         ClipOperation::Begin(shape) => {
             scene.fast_rounded_clip.begin(index, shape);
+            None
         }
         ClipOperation::End => {
             let scope = *scene
@@ -264,24 +317,20 @@ pub(crate) fn record(scene: &mut Scene, operation: ClipOperation) {
                 .last()
                 .expect("balanced rounded clips");
             scene.fast_rounded_clip.end(scope, index + 1);
+            scene
+                .fast_rounded_clip
+                .active
+                .is_empty()
+                .then(|| scene.fast_rounded_clip.scopes[scope].operations.clone())
         }
-    }
+    };
     scene
         .paint_operations
         .push(crate::scene::PaintOperation::FastRoundedClip(operation));
-}
-
-pub(crate) fn track(operation: ClipOperation, active: &mut Vec<Shape>) -> anyhow::Result<()> {
-    match operation {
-        ClipOperation::Begin(shape) => active.push(shape),
-        ClipOperation::End => {
-            anyhow::ensure!(
-                active.pop().is_some(),
-                "source scene closes a rounded clip that is not open"
-            );
-        }
+    if let Some(range) = finished_outer {
+        scene.fast_rounded_clip.captured_layers = 0;
+        crate::fast::rounded_clip_scene::compile_range(scene, range);
     }
-    Ok(())
 }
 
 #[cfg(any(test, feature = "test-support"))]

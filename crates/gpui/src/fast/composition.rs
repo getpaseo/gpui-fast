@@ -491,9 +491,11 @@ impl Scene {
             && self.surfaces.is_empty()
     }
 
-    /// Replays a range as a self-contained scene, restoring any layers that
-    /// were active at the start of the range and closing those still active at
-    /// its end. The scroll layers whose tiles the range composites come along.
+    /// Replays a range as a self-contained scene, restoring any layers and
+    /// rounded clips that were active at the start of the range in their
+    /// original nesting order and closing those still active at its end in
+    /// reverse LIFO order. The scroll layers whose tiles the range composites
+    /// come along.
     pub fn replay_balanced(&mut self, range: Range<usize>, previous_scene: &Scene) -> Result<()> {
         anyhow::ensure!(
             range.start <= range.end,
@@ -507,59 +509,97 @@ impl Scene {
             .paint_operations
             .get(range.clone())
             .context("scene replay range ends past the scene")?;
-        let mut active_layers = Vec::new();
-        let mut active_clips = Vec::new();
+        enum OpenScope {
+            Layer(Bounds<crate::ScaledPixels>),
+            Clip(crate::fast::rounded_clip::Shape),
+        }
+        let mut active: Vec<OpenScope> = Vec::new();
         for operation in prefix {
             match operation {
-                PaintOperation::StartLayer(bounds) => active_layers.push(*bounds),
+                PaintOperation::StartLayer(bounds) => active.push(OpenScope::Layer(*bounds)),
                 PaintOperation::EndLayer => {
-                    anyhow::ensure!(
-                        active_layers.pop().is_some(),
-                        "source scene closes a layer that is not open"
-                    );
+                    let Some(ix) = active
+                        .iter()
+                        .rposition(|scope| matches!(scope, OpenScope::Layer(_)))
+                    else {
+                        anyhow::bail!("source scene closes a layer that is not open");
+                    };
+                    active.remove(ix);
                 }
                 PaintOperation::Primitive(_) => {}
-                PaintOperation::FastRoundedClip(clip) => {
-                    crate::fast::rounded_clip::track(*clip, &mut active_clips)?
-                }
+                PaintOperation::FastRoundedClip(clip) => match clip {
+                    crate::fast::rounded_clip::ClipOperation::Begin(shape) => {
+                        active.push(OpenScope::Clip(*shape));
+                    }
+                    crate::fast::rounded_clip::ClipOperation::End => {
+                        let Some(ix) = active
+                            .iter()
+                            .rposition(|scope| matches!(scope, OpenScope::Clip(_)))
+                        else {
+                            anyhow::bail!("source scene closes a rounded clip that is not open");
+                        };
+                        active.remove(ix);
+                    }
+                },
             }
         }
 
         crate::fast::layers::paint::replay_layers(self, range, previous_scene);
-        for bounds in &active_layers {
-            self.push_layer(*bounds);
-        }
-        for shape in &active_clips {
-            crate::fast::rounded_clip::record(
-                self,
-                crate::fast::rounded_clip::ClipOperation::Begin(*shape),
-            );
+        for scope in &active {
+            match scope {
+                OpenScope::Layer(bounds) => self.push_layer(*bounds),
+                OpenScope::Clip(shape) => crate::fast::rounded_clip::record(
+                    self,
+                    crate::fast::rounded_clip::ClipOperation::Begin(*shape),
+                ),
+            }
         }
         for operation in operations {
             match operation {
                 PaintOperation::Primitive(primitive) => self.insert_primitive(primitive.clone()),
                 PaintOperation::StartLayer(bounds) => {
-                    active_layers.push(*bounds);
+                    active.push(OpenScope::Layer(*bounds));
                     self.push_layer(*bounds);
                 }
                 PaintOperation::EndLayer => {
-                    anyhow::ensure!(
-                        active_layers.pop().is_some(),
-                        "scene replay range closes a layer that is not open"
-                    );
+                    let Some(ix) = active
+                        .iter()
+                        .rposition(|scope| matches!(scope, OpenScope::Layer(_)))
+                    else {
+                        anyhow::bail!("scene replay range closes a layer that is not open");
+                    };
+                    active.remove(ix);
                     self.pop_layer();
                 }
                 PaintOperation::FastRoundedClip(clip) => {
-                    crate::fast::rounded_clip::track(*clip, &mut active_clips)?;
+                    match clip {
+                        crate::fast::rounded_clip::ClipOperation::Begin(shape) => {
+                            active.push(OpenScope::Clip(*shape));
+                        }
+                        crate::fast::rounded_clip::ClipOperation::End => {
+                            let Some(ix) = active
+                                .iter()
+                                .rposition(|scope| matches!(scope, OpenScope::Clip(_)))
+                            else {
+                                anyhow::bail!(
+                                    "source scene closes a rounded clip that is not open"
+                                );
+                            };
+                            active.remove(ix);
+                        }
+                    }
                     crate::fast::rounded_clip::record(self, *clip);
                 }
             }
         }
-        for _ in active_layers {
-            self.pop_layer();
-        }
-        for _ in active_clips {
-            crate::fast::rounded_clip::record(self, crate::fast::rounded_clip::ClipOperation::End);
+        for scope in active.into_iter().rev() {
+            match scope {
+                OpenScope::Layer(_) => self.pop_layer(),
+                OpenScope::Clip(_) => crate::fast::rounded_clip::record(
+                    self,
+                    crate::fast::rounded_clip::ClipOperation::End,
+                ),
+            }
         }
         Ok(())
     }
@@ -672,15 +712,16 @@ pub(crate) fn finish_input(window: &mut Window) {
 
 /// Native content blocks GPUI hover and click targets behind it, while keeping
 /// the existing GPUI scroll blockers and capture dispatch unchanged.
-pub(crate) fn hit_test(
+pub(crate) fn hit_test_into(
     frame: &crate::window::Frame,
     point: Point<Pixels>,
-) -> Option<crate::window::HitTest> {
+    result: &mut crate::window::HitTest,
+) -> bool {
     let input = &frame.fast_composition_input;
     if input.order.is_empty() {
-        return None;
+        return false;
     }
-    let mut result = crate::window::HitTest::default();
+    result.ids.clear();
     let mut hover = None;
     'surfaces: for (surface, native) in input.order.iter().rev() {
         if let Some(bounds) = native {
@@ -705,7 +746,7 @@ pub(crate) fn hit_test(
         }
     }
     result.hover_hitbox_count = hover.unwrap_or(result.ids.len());
-    Some(result)
+    true
 }
 
 impl SurfaceStarts {

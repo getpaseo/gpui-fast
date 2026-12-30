@@ -25,6 +25,16 @@ const MAX_CELLS_PER_AXIS: usize = 256;
 /// No entry: the end of a cell's list.
 const NONE: u32 = u32::MAX;
 
+#[cfg(test)]
+std::thread_local! {
+    static TOTAL_INSERTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn total_inserts() -> usize {
+    TOTAL_INSERTS.with(std::cell::Cell::get)
+}
+
 /// Hands out orderings for bounds inserted one after another, each one
 /// greater than that of every bounds inserted before it that it intersects,
 /// and no greater than it has to be, so that primitives that don't overlap
@@ -446,11 +456,20 @@ where
         self.replaying = false;
     }
 
+    /// Whether this tree is still replaying last frame's orderings without
+    /// having fallen back to building its grid.
+    #[cfg(test)]
+    pub(crate) fn is_replaying(&self) -> bool {
+        self.replaying
+    }
+
     /// Inserts bounds into the tree and returns its assigned ordering.
     ///
     /// The ordering is one greater than the maximum ordering of any
     /// existing bounds that intersect with the new bounds.
     pub fn insert(&mut self, new_bounds: Bounds<U>) -> u32 {
+        #[cfg(test)]
+        TOTAL_INSERTS.with(|count| count.set(count.get() + 1));
         if self.replaying {
             if let Some(ordering) = self.replay(&new_bounds) {
                 self.recorded.push((new_bounds, ordering));

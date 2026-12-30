@@ -138,7 +138,7 @@ pub use fast::layers::scene::{
     LAYER_TILE_TEXTURE_BASE, LayerContent, LayerFrame, LayerKey, SceneLayers, TileCoord,
     decode_layer_tile, layer_tile_id, layer_tile_texture_id,
 };
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(any(test, feature = "test-support", feature = "profiler"))]
 pub use fast::stats::LayoutStats;
 #[cfg(any(test, feature = "test-support"))]
 pub use fast::cpu_render_support::FillParts;
