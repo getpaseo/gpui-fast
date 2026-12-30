@@ -29,6 +29,7 @@ pub(crate) mod font_smoothing;
 pub(crate) mod frame_fit;
 pub(crate) mod global_id;
 pub(crate) mod glyphs;
+pub(crate) mod hit_test;
 pub(crate) mod idle_trim;
 pub(crate) mod image_scaling;
 pub(crate) mod image_sizing;

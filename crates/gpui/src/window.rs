@@ -749,7 +749,7 @@ pub(crate) struct CursorStyleRequest {
 
 #[derive(Default, Eq, PartialEq)]
 pub(crate) struct HitTest {
-    pub(crate) ids: SmallVec<[HitboxId; 8]>,
+    pub(crate) ids: crate::fast::hit_test::HitTestIds,
     pub(crate) hover_hitbox_count: usize,
 }
 

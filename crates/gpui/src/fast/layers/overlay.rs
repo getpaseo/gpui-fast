@@ -349,17 +349,24 @@ fn partition(
         return None;
     }
     // Every primitive in the order the renderer draws them: by draw order,
-    // then by kind, then as inserted.
-    let mut sequence: Vec<((u32, u8, usize), &Primitive)> = operations
-        .iter()
-        .enumerate()
-        .filter_map(|(ix, operation)| match operation {
-            PaintOperation::Primitive(primitive) => {
-                Some(((draw_order(primitive), rank(primitive), ix), primitive))
+    // then by kind, then as inserted. Primitives inside a rounded clip are
+    // drawn atomically through its compositing PolychromeSprite (rank 6) in
+    // paint order.
+    let mut clip_depth = 0usize;
+    let mut sequence: Vec<((u32, u8, usize), &Primitive)> = Vec::new();
+    for (ix, operation) in operations.iter().enumerate() {
+        match operation {
+            PaintOperation::FastRoundedClip(ClipOperation::Begin(_)) => clip_depth += 1,
+            PaintOperation::FastRoundedClip(ClipOperation::End) => {
+                clip_depth = clip_depth.saturating_sub(1);
             }
-            _ => None,
-        })
-        .collect();
+            PaintOperation::Primitive(primitive) => {
+                let effective_rank = if clip_depth > 0 { 6 } else { rank(primitive) };
+                sequence.push(((draw_order(primitive), effective_rank, ix), primitive));
+            }
+            _ => {}
+        }
+    }
     sequence.sort_unstable_by_key(|(key, _)| *key);
     let mut in_overlay = vec![false; operations.len()];
     let mut reaches: Vec<Bounds<ScaledPixels>> = Vec::new();

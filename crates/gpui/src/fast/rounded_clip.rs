@@ -221,6 +221,10 @@ impl SceneClips {
     }
 }
 
+pub(crate) fn is_capturing(scene: &Scene) -> bool {
+    !scene.fast_rounded_clip.active.is_empty()
+}
+
 pub(crate) fn clear(scene: &mut Scene) {
     scene.fast_rounded_clip.scopes.clear();
     scene.fast_rounded_clip.active.clear();
@@ -253,9 +257,10 @@ pub(crate) fn paint_children(
 pub(crate) fn record(scene: &mut Scene, operation: ClipOperation) {
     scene.fast_rounded_clip.compiled = false;
     let index = scene.len();
-    match operation {
+    let finished_outer = match operation {
         ClipOperation::Begin(shape) => {
             scene.fast_rounded_clip.begin(index, shape);
+            None
         }
         ClipOperation::End => {
             let scope = *scene
@@ -264,11 +269,19 @@ pub(crate) fn record(scene: &mut Scene, operation: ClipOperation) {
                 .last()
                 .expect("balanced rounded clips");
             scene.fast_rounded_clip.end(scope, index + 1);
+            scene
+                .fast_rounded_clip
+                .active
+                .is_empty()
+                .then(|| scene.fast_rounded_clip.scopes[scope].operations.clone())
         }
-    }
+    };
     scene
         .paint_operations
         .push(crate::scene::PaintOperation::FastRoundedClip(operation));
+    if let Some(range) = finished_outer {
+        crate::fast::rounded_clip_scene::compile_range(scene, range);
+    }
 }
 
 pub(crate) fn track(operation: ClipOperation, active: &mut Vec<Shape>) -> anyhow::Result<()> {

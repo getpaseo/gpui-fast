@@ -9,12 +9,12 @@
 //! rounded groups do not allocate intermediate render targets.
 
 use crate::fast::transform::{ScreenMove, TransformEntry, push_rebuilt_layer};
-use std::mem;
+use std::{mem, ops::Range};
 
 use crate::fast::rounded_clip::{ClipOperation, Shape};
 use crate::{
-    AtlasTextureId, AtlasTextureKind, AtlasTile, ColorFilter, ClipMask, LayerContent,
-    LayerFrame, LayerKey, PolychromeSprite, Rgba, ScaledPixels, Scene, TileId, TransformIndex,
+    AtlasTextureId, AtlasTextureKind, AtlasTile, ClipMask, ColorFilter, LayerContent, LayerFrame,
+    LayerKey, PathId, PolychromeSprite, Rgba, ScaledPixels, Scene, TileId, TransformIndex,
     TransformTable, TransformationMatrix,
     scene::{PaintOperation, Primitive},
 };
@@ -22,58 +22,36 @@ use crate::{
 const CLIP_TEXTURE_BASE: u32 = 0xF100_0000;
 const GEOMETRY_KEY: LayerKey = LayerKey(u32::MAX);
 
-/// Materialize private paint scopes as existing, renderer-readable layer
-/// objects. Preserve the original operation stream for retained paint ranges.
+struct OpenScope {
+    group: u32,
+    scene: Scene,
+    uses_transform: bool,
+    referenced_layers: Vec<LayerKey>,
+    op_positions: Vec<usize>,
+}
+
+/// Compile a single outermost rounded clip scope (`range` in
+/// `scene.paint_operations`) directly into `scene` as its closing `End`
+/// arrives, without replaying primitives outside rounded clip scopes or
+/// rebuilding the root `BoundsTree`.
 ///
 /// What an effect group draws is drawn into the group's texture, so a scope
 /// opened inside a group is a scene of that group, and the sprite that
 /// composites the scope is a primitive of the group. A scope's scene holds
 /// the group's primitives plainly: the group's texture is drawn from it.
-pub(crate) fn compile(scene: &mut Scene) {
-    if scene.fast_rounded_clip.scopes.is_empty() || scene.fast_rounded_clip.compiled {
-        return;
-    }
-    let operations = mem::take(&mut scene.paint_operations);
-    let scope_groups = scope_groups(&operations, &scene.transforms);
-    let layers: Vec<LayerFrame> = scene
-        .layers
-        .frames
-        .iter()
-        .filter(|frame| frame.tile_size != 0)
-        .cloned()
-        .collect();
-    let transforms = scene.transforms.clone();
-    // The one table every scene of the frame shares, as renderers upload only
-    // the frame's own: entries made here go into it, whichever scene they are
-    // for.
-    let mut table = transforms.clone();
-    let new_scene = || {
-        let mut scene = Scene::default();
-        scene.layers.frames = layers.clone();
-        scene.transforms = transforms.clone();
-        scene
-    };
-    let mut root = new_scene();
-    root.groups = scene.groups.clone();
-    // The scopes being painted, with the group each is in.
-    let mut open: Vec<(u32, Scene)> = Vec::new();
-    let mut shapes = Vec::new();
-    // Whether each begun scope repeats one active, and its group.
+pub(crate) fn compile_range(scene: &mut Scene, range: Range<usize>) {
+    let mut operations = mem::take(&mut scene.paint_operations);
+    let range_start = range.start;
+    let scope_groups = scope_groups(&operations[range.clone()], &scene.transforms);
+
+    let mut open: Vec<OpenScope> = Vec::new();
+    let mut shapes: Vec<Shape> = Vec::new();
     let mut begun: Vec<(bool, u32)> = Vec::new();
     let mut next_scope = 0;
-    // The scene a primitive of `group` is inserted into: the innermost scope
-    // of the group, or the frame's.
-    fn target<'a>(
-        open: &'a mut [(u32, Scene)],
-        root: &'a mut Scene,
-        group: u32,
-    ) -> (bool, &'a mut Scene) {
-        match open.iter_mut().rev().find(|(scope, _)| *scope == group) {
-            Some((_, scene)) => (false, scene),
-            None => (true, root),
-        }
-    }
-    for (position, operation) in operations.iter().enumerate() {
+    let mut stamped_orders: Vec<(usize, u32)> = Vec::new();
+
+    for (position, operation) in operations[range.clone()].iter().enumerate() {
+        let abs_pos = range_start + position;
         match operation {
             PaintOperation::FastRoundedClip(ClipOperation::Begin(shape)) => {
                 let already_active = shapes.contains(shape);
@@ -82,7 +60,13 @@ pub(crate) fn compile(scene: &mut Scene) {
                 begun.push((already_active, group));
                 shapes.push(*shape);
                 if !already_active {
-                    open.push((group, new_scene()));
+                    open.push(OpenScope {
+                        group,
+                        scene: Scene::default(),
+                        uses_transform: false,
+                        referenced_layers: Vec::new(),
+                        op_positions: Vec::new(),
+                    });
                 }
             }
             PaintOperation::FastRoundedClip(ClipOperation::End) => {
@@ -91,16 +75,39 @@ pub(crate) fn compile(scene: &mut Scene) {
                 if redundant {
                     continue;
                 }
-                let (_, mut child) = open.pop().expect("rounded clip scene");
+                let OpenScope {
+                    scene: mut child,
+                    uses_transform,
+                    referenced_layers,
+                    op_positions,
+                    ..
+                } = open.pop().expect("rounded clip scene");
                 if child.is_empty() {
                     continue;
                 }
+                for key in referenced_layers {
+                    if let Some(frame) = scene
+                        .layers
+                        .frames
+                        .iter()
+                        .find(|frame| frame.key == key && frame.tile_size != 0)
+                    {
+                        child.layers.frames.push(frame.clone());
+                    }
+                }
                 child.layers.frames.push(geometry(shape));
-                child.transforms = table.clone();
-                child.finish();
-                let (in_frame, parent) = target(&mut open, &mut root, group);
-                let key = LayerKey(0x0100_0000 + parent.layers.frames.len() as u32);
-                parent.layers.frames.push(LayerFrame {
+                if uses_transform {
+                    child.transforms = clone_transforms_for_render(&scene.transforms);
+                }
+                crate::fast::scene::sort_in_drawing_order(&mut child);
+
+                let parent_scope = open.iter_mut().rev().find(|scope| scope.group == group);
+                let (in_frame, parent_frames) = match parent_scope {
+                    Some(scope) => (false, &mut scope.scene.layers.frames),
+                    None => (true, &mut scene.layers.frames),
+                };
+                let key = LayerKey(0x0100_0000 + parent_frames.len() as u32);
+                parent_frames.push(LayerFrame {
                     key,
                     generation: 0,
                     background: Rgba::default(),
@@ -108,94 +115,214 @@ pub(crate) fn compile(scene: &mut Scene) {
                     content: LayerContent::from(child),
                     dirty_tiles: Vec::new(),
                 });
-                mem::swap(&mut parent.transforms, &mut table);
-                let transform = if in_frame {
-                    parent.transforms.intern_in_group(
+                let sprite = PolychromeSprite {
+                    order: 0,
+                    transform_index: 0,
+                    grayscale: false.into(),
+                    opacity: 1.,
+                    bounds: shape.bounds,
+                    content_mask: ClipMask::new(shape.bounds),
+                    corner_radii: shape.radii.map(|radius| radius.width),
+                    tile: AtlasTile {
+                        texture_id: AtlasTextureId {
+                            index: CLIP_TEXTURE_BASE + key.0 - 0x0100_0000,
+                            kind: AtlasTextureKind::Polychrome,
+                        },
+                        tile_id: TileId(0),
+                        padding: 0,
+                        bounds: Default::default(),
+                    },
+                };
+                if in_frame {
+                    let transform = scene.transforms.intern_in_group(
                         TransformationMatrix::unit(),
                         ColorFilter::IDENTITY,
                         group,
-                    )
-                } else {
-                    TransformIndex::IDENTITY
-                };
-                parent.insert_under(
-                    PolychromeSprite {
-                        order: 0,
-                        transform_index: 0,
-                        grayscale: false.into(),
-                        opacity: 1.,
-                        bounds: shape.bounds,
-                        content_mask: ClipMask::new(shape.bounds),
-                        corner_radii: shape.radii.map(|radius| radius.width),
-                        tile: AtlasTile {
-                            texture_id: AtlasTextureId {
-                                index: CLIP_TEXTURE_BASE + key.0 - 0x0100_0000,
-                                kind: AtlasTextureKind::Polychrome,
-                            },
-                            tile_id: TileId(0),
-                            padding: 0,
-                            bounds: Default::default(),
-                        },
+                    );
+                    if let Some(order) = insert_compiled(scene, sprite.into(), transform) {
+                        stamped_orders.extend(op_positions.into_iter().map(|pos| (pos, order)));
                     }
-                    .into(),
-                    transform,
-                    false,
-                );
-                mem::swap(&mut parent.transforms, &mut table);
+                } else {
+                    let parent = open
+                        .iter_mut()
+                        .rev()
+                        .find(|scope| scope.group == group)
+                        .expect("enclosing rounded clip scope");
+                    parent.op_positions.extend(op_positions);
+                    parent
+                        .scene
+                        .insert_under(sprite.into(), TransformIndex::IDENTITY, false);
+                }
             }
             PaintOperation::Primitive(primitive) => {
                 let group = primitive_group(primitive, &scene.transforms);
                 let index = primitive.transform_index();
-                let (in_frame, target) = target(&mut open, &mut root, group);
-                mem::swap(&mut target.transforms, &mut table);
-                let index = match (in_frame, group, primitive) {
-                    (true, group, Primitive::Path(_)) if group != 0 => {
-                        target.transforms.intern_in_group(
-                            TransformationMatrix::unit(),
-                            ColorFilter::IDENTITY,
-                            group,
-                        )
+                if let Some(target) = open.iter_mut().rev().find(|scope| scope.group == group) {
+                    let index = match (group, primitive) {
+                        (group, Primitive::Path(_)) if group != 0 => TransformIndex::IDENTITY,
+                        (group, _) if group != 0 => {
+                            let entry = scene.transforms.entry(index);
+                            scene
+                                .transforms
+                                .intern_entry(TransformEntry { group: 0, ..entry })
+                        }
+                        _ => index,
+                    };
+                    if !index.is_identity() {
+                        target.uses_transform = true;
                     }
-                    (false, group, Primitive::Path(_)) if group != 0 => TransformIndex::IDENTITY,
-                    (false, group, _) if group != 0 => {
-                        let entry = target.transforms.entry(index);
-                        target
-                            .transforms
-                            .intern_entry(TransformEntry { group: 0, ..entry })
+                    if let Primitive::PolychromeSprite(sprite) = primitive
+                        && let Some((key, _)) =
+                            crate::decode_layer_tile(sprite.tile.texture_id, sprite.tile.tile_id)
+                        && !target.referenced_layers.contains(&key)
+                    {
+                        target.referenced_layers.push(key);
                     }
-                    _ => index,
-                };
-                target.insert_under(primitive.clone(), index, false);
-                mem::swap(&mut target.transforms, &mut table);
+                    target.op_positions.push(abs_pos);
+                    mem::swap(&mut target.scene.transforms, &mut scene.transforms);
+                    target.scene.insert_under(primitive.clone(), index, false);
+                    mem::swap(&mut target.scene.transforms, &mut scene.transforms);
+                } else {
+                    let index = match (group, primitive) {
+                        (group, Primitive::Path(_)) if group != 0 => {
+                            scene.transforms.intern_in_group(
+                                TransformationMatrix::unit(),
+                                ColorFilter::IDENTITY,
+                                group,
+                            )
+                        }
+                        _ => index,
+                    };
+                    if let Some(order) = insert_compiled(scene, primitive.clone(), index) {
+                        stamped_orders.push((abs_pos, order));
+                    }
+                }
             }
             // Its primitives keep their transforms, and the scope scenes have
             // none current.
             PaintOperation::StartLayer(bounds) => {
-                let rest = &operations[position + 1..];
-                let scene = match open.last_mut() {
-                    Some((_, scope)) => scope,
-                    None => &mut root,
-                };
-                push_rebuilt_layer(scene, *bounds, rest, &transforms);
+                let rest = &operations[abs_pos + 1..range.end];
+                if let Some(scope) = open.last_mut() {
+                    push_rebuilt_layer(&mut scope.scene, *bounds, rest, &scene.transforms);
+                }
             }
-            PaintOperation::EndLayer => match open.last_mut() {
-                Some((_, scope)) => scope.pop_layer(),
-                None => root.pop_layer(),
-            },
+            PaintOperation::EndLayer => {
+                if let Some(scope) = open.last_mut() {
+                    scope.scene.pop_layer();
+                }
+            }
         }
     }
+
     assert!(
         shapes.is_empty() && open.is_empty(),
         "balanced rounded clips"
     );
-    let mut compiled = root;
-    compiled.transforms = table;
-    compiled.groups = mem::take(&mut scene.groups);
-    compiled.paint_operations = operations;
-    compiled.fast_rounded_clip = mem::take(&mut scene.fast_rounded_clip);
-    compiled.fast_rounded_clip.compiled = true;
-    compiled.sort_scratch = mem::take(&mut scene.sort_scratch);
-    *scene = compiled;
+    for (pos, order) in stamped_orders {
+        if let PaintOperation::Primitive(primitive) = &mut operations[pos] {
+            set_primitive_order(primitive, order);
+        }
+    }
+    scene.paint_operations = operations;
+}
+
+fn set_primitive_order(primitive: &mut Primitive, order: u32) {
+    match primitive {
+        Primitive::Shadow(shadow) => shadow.order = order,
+        Primitive::Quad(quad) => quad.order = order,
+        Primitive::Path(path) => path.order = order,
+        Primitive::Underline(underline) => underline.order = order,
+        Primitive::MonochromeSprite(sprite) => sprite.order = order,
+        Primitive::SubpixelSprite(sprite) => sprite.order = order,
+        Primitive::PolychromeSprite(sprite) => sprite.order = order,
+        Primitive::Surface(surface) => surface.order = order,
+        Primitive::ExternalTexture(texture) => texture.order = order,
+    }
+}
+
+/// Inserts a compiled primitive directly into `scene` without duplicating it
+/// into `scene.paint_operations` or re-expanding `scene.groups` bounds.
+fn insert_compiled(
+    scene: &mut Scene,
+    mut primitive: Primitive,
+    transform: TransformIndex,
+) -> Option<u32> {
+    let clipped_bounds =
+        crate::fast::transform::screen_bounds(&scene.transforms, &primitive, transform, false)?;
+    primitive.set_transform_index(transform);
+    let group = scene.transforms.group(transform);
+    let order = scene
+        .layer_stack
+        .last()
+        .copied()
+        .unwrap_or_else(|| scene.primitive_bounds.insert(clipped_bounds));
+    match &mut primitive {
+        Primitive::Shadow(shadow) => {
+            shadow.order = order;
+            scene.shadows.push(*shadow);
+        }
+        Primitive::Quad(quad) => {
+            quad.order = order;
+            scene.quads.push(*quad);
+        }
+        Primitive::Path(path) => {
+            path.order = order;
+            path.id = PathId(scene.paths.len());
+            path.group = group;
+            scene.paths.push(path.clone());
+        }
+        Primitive::Underline(underline) => {
+            underline.order = order;
+            scene.underlines.push(*underline);
+        }
+        Primitive::MonochromeSprite(sprite) => {
+            sprite.order = order;
+            scene.monochrome_sprites.push(*sprite);
+        }
+        Primitive::SubpixelSprite(sprite) => {
+            sprite.order = order;
+            scene.subpixel_sprites.push(*sprite);
+        }
+        Primitive::PolychromeSprite(sprite) => {
+            sprite.order = order;
+            scene.polychrome_sprites.push(*sprite);
+        }
+        Primitive::Surface(surface) => {
+            surface.order = order;
+            scene.surfaces.push(surface.clone());
+        }
+        Primitive::ExternalTexture(texture) => {
+            texture.order = order;
+            scene.external_textures.push(texture.clone());
+        }
+    }
+    Some(order)
+}
+
+/// Clones the read-only transform arrays needed by renderers without cloning
+/// the interning lookup map.
+fn clone_transforms_for_render(table: &TransformTable) -> TransformTable {
+    TransformTable {
+        entries: table.entries.clone(),
+        paints: table.paints.clone(),
+        groups: table.groups.clone(),
+        lookup: std::collections::HashMap::new(),
+        filtered: table.filtered,
+    }
+}
+
+/// Verifies every rounded clip scope was balanced and marks the scene compiled.
+/// Scopes are compiled incrementally as each outermost `ClipOperation::End`
+/// closes, so primitives outside rounded clip scopes are never replayed.
+pub(crate) fn compile(scene: &mut Scene) {
+    if scene.fast_rounded_clip.scopes.is_empty() || scene.fast_rounded_clip.compiled {
+        return;
+    }
+    assert!(
+        !crate::fast::rounded_clip::is_capturing(scene),
+        "balanced rounded clips"
+    );
+    scene.fast_rounded_clip.compiled = true;
 }
 
 fn primitive_group(primitive: &Primitive, transforms: &crate::TransformTable) -> u32 {
@@ -330,7 +457,7 @@ fn translated_scene(
         }
     }
     mem::swap(&mut moved.transforms, table);
-    moved.transforms = table.clone();
+    moved.transforms = clone_transforms_for_render(table);
     moved.finish();
     moved
 }
@@ -351,5 +478,314 @@ fn geometry(shape: Shape) -> LayerFrame {
         tile_size: 0,
         content: Scene::default().into(),
         dirty_tiles: Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::bounds_tree::total_inserts;
+    use crate::fast::rounded_clip::{ClipOperation, Shape, record};
+    use crate::{
+        AtlasTextureId, AtlasTextureKind, AtlasTile, Bounds, ClipMask, Corners, DevicePixels,
+        MonochromeSprite, Quad, ScaledPixels, Scene, TileId, point, size,
+    };
+
+    fn rect(x: f32, y: f32, w: f32, h: f32) -> Bounds<ScaledPixels> {
+        Bounds {
+            origin: point(ScaledPixels(x), ScaledPixels(y)),
+            size: size(ScaledPixels(w), ScaledPixels(h)),
+        }
+    }
+
+    fn clip_shape(bounds: Bounds<ScaledPixels>, radius: f32) -> Shape {
+        let r = size(ScaledPixels(radius), ScaledPixels(radius));
+        Shape {
+            bounds,
+            radii: Corners {
+                top_left: r,
+                top_right: r,
+                bottom_right: r,
+                bottom_left: r,
+            },
+        }
+    }
+
+    fn quad(bounds: Bounds<ScaledPixels>) -> Quad {
+        Quad {
+            bounds,
+            content_mask: ClipMask::new(rect(-1000., -1000., 6000., 6000.)),
+            ..Default::default()
+        }
+    }
+
+    fn glyph(bounds: Bounds<ScaledPixels>, id: u32) -> MonochromeSprite {
+        MonochromeSprite {
+            order: 0,
+            transform_index: 0,
+            bounds,
+            content_mask: ClipMask::new(rect(-1000., -1000., 6000., 6000.)),
+            color: crate::black(),
+            tile: AtlasTile {
+                texture_id: AtlasTextureId {
+                    index: 0,
+                    kind: AtlasTextureKind::Monochrome,
+                },
+                tile_id: TileId(id),
+                padding: 0,
+                bounds: Bounds {
+                    origin: point(DevicePixels(0), DevicePixels(0)),
+                    size: size(DevicePixels(8), DevicePixels(14)),
+                },
+            },
+        }
+    }
+
+    fn paint_sparse_rounded_clip_scene(scene: &mut Scene, y_offset: f32) {
+        // 4,000 primitives outside rounded clips (quads + text glyph layers)
+        // plus 12 sparse rounded clips holding 5 primitives each (60 inside).
+        for row in 0..80 {
+            let y = y_offset + row as f32 * 24.;
+            scene.insert_primitive(quad(rect(0., y, 1200., 22.)));
+            scene.push_layer(rect(60., y + 2., 900., 18.));
+            for col in 0..49 {
+                let x = 60. + col as f32 * 10.;
+                scene.insert_primitive(glyph(rect(x, y + 3., 8., 14.), (row * 50 + col) as u32));
+            }
+            scene.pop_layer();
+
+            if row % 7 == 0 && row < 84 {
+                let clip_bounds = rect(8., y + 2., 32., 32.);
+                record(scene, ClipOperation::Begin(clip_shape(clip_bounds, 12.)));
+                for i in 0..5 {
+                    scene.insert_primitive(quad(rect(
+                        8. + i as f32 * 2.,
+                        y + 2. + i as f32 * 2.,
+                        24.,
+                        24.,
+                    )));
+                }
+                record(scene, ClipOperation::End);
+            }
+        }
+    }
+
+    #[test]
+    fn scene_finish_does_not_rebuild_bounds_tree_outside_rounded_clips() {
+        let mut scene = Scene::default();
+        for i in 0..2000 {
+            let x = (i % 40) as f32 * 25.;
+            let y = (i / 40) as f32 * 25.;
+            scene.insert_primitive(quad(rect(x, y, 20., 20.)));
+        }
+        for c in 0..4 {
+            let bounds = rect(10. + c as f32 * 60., 10., 40., 40.);
+            record(&mut scene, ClipOperation::Begin(clip_shape(bounds, 8.)));
+            for j in 0..4 {
+                scene.insert_primitive(quad(rect(
+                    bounds.origin.x.0 + j as f32,
+                    bounds.origin.y.0 + j as f32,
+                    20.,
+                    20.,
+                )));
+            }
+            record(&mut scene, ClipOperation::End);
+        }
+
+        let before_finish = total_inserts();
+        scene.finish();
+        let finish_inserts = total_inserts() - before_finish;
+        assert_eq!(
+            finish_inserts, 0,
+            "Scene::finish replayed/rebuilt BoundsTree {finish_inserts} times"
+        );
+        assert_eq!(scene.quads.len(), 2000);
+        assert_eq!(scene.polychrome_sprites.len(), 4);
+
+        // Frame 2 with identical scene must keep BoundsTree replaying instead of discarding it.
+        scene.clear();
+        for i in 0..2000 {
+            let x = (i % 40) as f32 * 25.;
+            let y = (i / 40) as f32 * 25.;
+            scene.insert_primitive(quad(rect(x, y, 20., 20.)));
+        }
+        for c in 0..4 {
+            let bounds = rect(10. + c as f32 * 60., 10., 40., 40.);
+            record(&mut scene, ClipOperation::Begin(clip_shape(bounds, 8.)));
+            for j in 0..4 {
+                scene.insert_primitive(quad(rect(
+                    bounds.origin.x.0 + j as f32,
+                    bounds.origin.y.0 + j as f32,
+                    20.,
+                    20.,
+                )));
+            }
+            record(&mut scene, ClipOperation::End);
+        }
+        scene.finish();
+        assert!(
+            scene.primitive_bounds.is_replaying(),
+            "BoundsTree lost cross-frame replay state when scene contained rounded clips"
+        );
+    }
+
+    #[test]
+    fn overlapping_primitives_around_rounded_clip_keep_exact_draw_order() {
+        let mut scene = Scene::default();
+        // Left: A (order 1). Right: B, C, D (orders 1, 2, 3).
+        let left = rect(0., 0., 50., 50.);
+        let right = rect(50., 0., 50., 50.);
+        let span = rect(0., 0., 100., 50.);
+        scene.insert_primitive(quad(left));
+        scene.insert_primitive(quad(right));
+        scene.insert_primitive(quad(right));
+        scene.insert_primitive(quad(right));
+
+        // Rounded clip spans both left and right, containing P1 (left) and P2 (right).
+        record(&mut scene, ClipOperation::Begin(clip_shape(span, 10.)));
+        scene.insert_primitive(quad(left));
+        scene.insert_primitive(quad(right));
+        record(&mut scene, ClipOperation::End);
+
+        // E at left painted after clip must draw strictly after the clip sprite.
+        scene.insert_primitive(quad(left));
+        scene.finish();
+
+        let clip_order = scene.polychrome_sprites[0].order;
+        let max_before_order = scene.quads[..4].iter().map(|q| q.order).max().unwrap();
+        let after_order = scene.quads[4].order;
+        assert_eq!(max_before_order, 3);
+        assert_eq!(clip_order, 4);
+        assert_eq!(after_order, 5);
+    }
+
+    #[test]
+    fn rounded_clip_inside_effect_group_preserves_tight_group_bounds() {
+        let mut scene = Scene::default();
+        let window_bounds = rect(0., 0., 500., 500.);
+        let group = scene.begin_effect_group(0.5);
+        // Large rounded clip (0..400) wrapping a small quad (50..70): the effect
+        // group's texture must still tightly hug the painted quad (+ 1 px fringe),
+        // not expand to the clip bounds.
+        record(
+            &mut scene,
+            ClipOperation::Begin(clip_shape(rect(0., 0., 400., 400.), 16.)),
+        );
+        scene.insert_primitive(quad(rect(50., 50., 20., 20.)));
+        record(&mut scene, ClipOperation::End);
+        scene.end_effect_group(group, window_bounds);
+        scene.finish();
+
+        assert_eq!(scene.groups.len(), 1);
+        assert_eq!(scene.groups[0].bounds, rect(49., 49., 22., 22.));
+        assert_eq!(scene.group_scenes[0].polychrome_sprites.len(), 1);
+        assert_eq!(scene.group_scenes[0].layers.frames.len(), 1);
+    }
+
+    #[test]
+    fn rounded_clip_nested_empty_dedup_and_layers_match_semantics() {
+        let mut scene = Scene::default();
+        let outer = clip_shape(rect(0., 0., 100., 100.), 12.);
+        let inner = clip_shape(rect(10., 10., 80., 80.), 8.);
+
+        // Empty rounded clip emits no layer frame or sprite.
+        record(&mut scene, ClipOperation::Begin(outer));
+        record(&mut scene, ClipOperation::End);
+        assert!(scene.polychrome_sprites.is_empty());
+        assert!(scene.layers.frames.is_empty());
+
+        // Outer layer wrapping a rounded clip gives the clip sprite the layer's order.
+        scene.insert_primitive(quad(rect(0., 0., 100., 100.))); // order 1
+        scene.push_layer(rect(0., 0., 100., 100.)); // layer order 2
+        record(&mut scene, ClipOperation::Begin(outer));
+        // Duplicate identical outer shape must be deduplicated.
+        record(&mut scene, ClipOperation::Begin(outer));
+        // Distinct inner shape containing a text layer.
+        record(&mut scene, ClipOperation::Begin(inner));
+        scene.push_layer(rect(15., 15., 50., 20.));
+        scene.insert_primitive(glyph(rect(15., 15., 8., 14.), 1));
+        scene.pop_layer();
+        record(&mut scene, ClipOperation::End);
+        record(&mut scene, ClipOperation::End);
+        record(&mut scene, ClipOperation::End);
+        scene.pop_layer();
+        scene.finish();
+
+        assert_eq!(scene.polychrome_sprites.len(), 1);
+        assert_eq!(scene.polychrome_sprites[0].order, 2);
+        // Only outer clip frame at root (duplicate was collapsed; inner lives inside outer).
+        assert_eq!(scene.layers.frames.len(), 1);
+        let outer_child = scene.layers.frames[0]
+            .content
+            .scene()
+            .expect("outer clip child scene");
+        // Inner clip frame + geometry frame.
+        assert_eq!(outer_child.layers.frames.len(), 2);
+        assert_eq!(outer_child.polychrome_sprites.len(), 1);
+        let inner_child = outer_child.layers.frames[0]
+            .content
+            .scene()
+            .expect("inner clip child scene");
+        assert_eq!(inner_child.monochrome_sprites.len(), 1);
+
+        // Replaying into a fresh scene produces the exact same compiled structure.
+        let mut replayed = Scene::default();
+        replayed.replay(0..scene.len(), &scene);
+        replayed.finish();
+        assert_eq!(replayed.polychrome_sprites.len(), 1);
+        assert_eq!(replayed.polychrome_sprites[0].order, 2);
+        assert_eq!(replayed.layers.frames.len(), 1);
+    }
+
+    #[test]
+    #[ignore = "microbenchmark for Scene::finish with sparse rounded clips"]
+    fn bench_scene_finish_with_sparse_rounded_clips() {
+        let mut scene = Scene::default();
+        for _ in 0..30 {
+            scene.clear();
+            paint_sparse_rounded_clip_scene(&mut scene, 0.);
+            scene.finish();
+        }
+
+        let iters = 300u32;
+
+        // 1. Steady-state identical frames (full frame + finish-only breakdown)
+        let mut steady_total = std::time::Duration::ZERO;
+        let mut steady_finish = std::time::Duration::ZERO;
+        for _ in 0..iters {
+            let t0 = std::time::Instant::now();
+            scene.clear();
+            paint_sparse_rounded_clip_scene(&mut scene, 0.);
+            let t1 = std::time::Instant::now();
+            scene.finish();
+            let t2 = std::time::Instant::now();
+            steady_total += t2 - t0;
+            steady_finish += t2 - t1;
+        }
+
+        // 2. Scrolling frames (y shifts every tick, defeating identical replay)
+        let mut scroll_total = std::time::Duration::ZERO;
+        let mut scroll_finish = std::time::Duration::ZERO;
+        for i in 0..iters {
+            let y_offset = (i as f32) * 3.5;
+            let t0 = std::time::Instant::now();
+            scene.clear();
+            paint_sparse_rounded_clip_scene(&mut scene, y_offset);
+            let t1 = std::time::Instant::now();
+            scene.finish();
+            let t2 = std::time::Instant::now();
+            scroll_total += t2 - t0;
+            scroll_finish += t2 - t1;
+        }
+
+        eprintln!(
+            "BENCH steady: total={:.1} us/frame, finish={:.1} us/frame | scroll: total={:.1} us/frame, finish={:.1} us/frame | quads={} glyphs={} clips={}",
+            steady_total.as_secs_f64() * 1e6 / iters as f64,
+            steady_finish.as_secs_f64() * 1e6 / iters as f64,
+            scroll_total.as_secs_f64() * 1e6 / iters as f64,
+            scroll_finish.as_secs_f64() * 1e6 / iters as f64,
+            scene.quads.len(),
+            scene.monochrome_sprites.len(),
+            scene.polychrome_sprites.len(),
+        );
     }
 }
