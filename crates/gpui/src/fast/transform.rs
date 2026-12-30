@@ -291,10 +291,7 @@ fn push_layer_landing(
     bounds: Bounds<ScaledPixels>,
     landing: Bounds<ScaledPixels>,
 ) {
-    if crate::fast::rounded_clip::is_capturing(scene) {
-        scene
-            .paint_operations
-            .push(PaintOperation::StartLayer(bounds));
+    if crate::fast::rounded_clip::capture_push_layer(scene, bounds) {
         return;
     }
     let order = scene.primitive_bounds.insert(landing);

@@ -655,9 +655,7 @@ impl Scene {
     }
 
     pub fn push_layer(&mut self, bounds: Bounds<ScaledPixels>) {
-        if crate::fast::rounded_clip::is_capturing(self) {
-            self.paint_operations
-                .push(PaintOperation::StartLayer(bounds));
+        if crate::fast::rounded_clip::capture_push_layer(self, bounds) {
             return;
         }
         let order = self
@@ -669,9 +667,10 @@ impl Scene {
     }
 
     pub fn pop_layer(&mut self) {
-        if !crate::fast::rounded_clip::is_capturing(self) {
-            self.layer_stack.pop();
+        if crate::fast::rounded_clip::capture_pop_layer(self) {
+            return;
         }
+        self.layer_stack.pop();
         self.paint_operations.push(PaintOperation::EndLayer);
     }
 
@@ -717,11 +716,7 @@ impl Scene {
             }
         }
         if crate::fast::rounded_clip::is_capturing(self) {
-            if let Primitive::Path(path) = &mut primitive {
-                path.group = group;
-            }
-            self.paint_operations
-                .push(PaintOperation::Primitive(primitive));
+            crate::fast::rounded_clip::capture_primitive(self, primitive, group);
             return;
         }
 

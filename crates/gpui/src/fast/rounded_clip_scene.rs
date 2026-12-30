@@ -226,7 +226,7 @@ pub(crate) fn compile_range(scene: &mut Scene, range: Range<usize>) {
     scene.paint_operations = operations;
 }
 
-fn set_primitive_order(primitive: &mut Primitive, order: u32) {
+pub(crate) fn set_primitive_order(primitive: &mut Primitive, order: u32) {
     match primitive {
         Primitive::Shadow(shadow) => shadow.order = order,
         Primitive::Quad(quad) => quad.order = order,
@@ -734,6 +734,209 @@ mod tests {
         assert_eq!(replayed.polychrome_sprites.len(), 1);
         assert_eq!(replayed.polychrome_sprites[0].order, 2);
         assert_eq!(replayed.layers.frames.len(), 1);
+    }
+
+    #[test]
+    fn replay_balanced_with_active_layer_and_rounded_clip_does_not_leak_layer_stack() {
+        let clip_a = clip_shape(rect(0., 0., 120., 120.), 12.);
+        let layer_bounds = rect(0., 0., 120., 120.);
+
+        // Test both nesting orders: Layer outside Clip, and Clip outside Layer.
+        for layer_outer in [true, false] {
+            let mut source = Scene::default();
+            if layer_outer {
+                source.push_layer(layer_bounds);
+                record(&mut source, ClipOperation::Begin(clip_a));
+            } else {
+                record(&mut source, ClipOperation::Begin(clip_a));
+                source.push_layer(layer_bounds);
+            }
+            let r1_start = source.len();
+            source.insert_primitive(quad(rect(10., 10., 40., 40.)));
+            let r1_end = source.len();
+            let r2_start = source.len();
+            source.insert_primitive(quad(rect(20., 20., 40., 40.)));
+            let r2_end = source.len();
+            if layer_outer {
+                record(&mut source, ClipOperation::End);
+                source.pop_layer();
+            } else {
+                source.pop_layer();
+                record(&mut source, ClipOperation::End);
+            }
+            source.finish();
+
+            let mut target = Scene::default();
+            target.replay_balanced(r1_start..r1_end, &source).unwrap();
+            assert!(
+                target.layer_stack.is_empty(),
+                "layer_outer={layer_outer}: layer_stack leaked after first replay_balanced"
+            );
+            target.replay_balanced(r2_start..r2_end, &source).unwrap();
+            assert!(
+                target.layer_stack.is_empty(),
+                "layer_outer={layer_outer}: layer_stack leaked after second replay_balanced"
+            );
+
+            // Subsequent overlapping quads must receive distinct ascending orders,
+            // proving no leaked layer order flattened them.
+            target.insert_primitive(quad(rect(10., 10., 40., 40.)));
+            target.insert_primitive(quad(rect(10., 10., 40., 40.)));
+            target.finish();
+
+            let tail = &target.quads[target.quads.len() - 2..];
+            assert!(
+                tail[1].order > tail[0].order,
+                "layer_outer={layer_outer}: overlapping quads after replay_balanced shared order ({} vs {})",
+                tail[0].order,
+                tail[1].order
+            );
+        }
+    }
+
+    #[test]
+    fn pop_layer_for_outer_layer_while_clip_open_still_pops_layer_stack() {
+        let mut scene = Scene::default();
+        scene.push_layer(rect(0., 0., 100., 100.));
+        assert_eq!(scene.layer_stack.len(), 1);
+        record(
+            &mut scene,
+            ClipOperation::Begin(clip_shape(rect(0., 0., 100., 100.), 8.)),
+        );
+        // Even if an outer layer pops while capturing (interleaved), captured_layers == 0
+        // ensures Scene::layer_stack is popped rather than leaked.
+        scene.pop_layer();
+        assert!(scene.layer_stack.is_empty());
+        record(&mut scene, ClipOperation::End);
+        scene.finish();
+        assert!(scene.layer_stack.is_empty());
+    }
+
+    #[test]
+    fn nested_rounded_clips_propagate_referenced_scroll_layers_and_transforms() {
+        let mut scene = Scene::default();
+        let layer_key = crate::LayerKey(7);
+        let tile_coord = crate::TileCoord { x: 0, y: 0 };
+        scene.layers.frames.push(crate::LayerFrame {
+            key: layer_key,
+            generation: 1,
+            background: crate::Rgba::default(),
+            tile_size: 256,
+            content: Scene::default().into(),
+            dirty_tiles: Vec::new(),
+        });
+
+        let outer_shape = clip_shape(rect(0., 0., 200., 200.), 16.);
+        let inner_shape = clip_shape(rect(10., 10., 150., 150.), 10.);
+        let sibling_shape = clip_shape(rect(220., 0., 80., 80.), 8.);
+
+        // Outer clip containing a nested inner clip with a scroll-layer tile
+        // sprite and a transformed + color-filtered quad.
+        record(&mut scene, ClipOperation::Begin(outer_shape));
+        record(&mut scene, ClipOperation::Begin(inner_shape));
+        scene.insert_primitive(crate::PolychromeSprite {
+            order: 0,
+            transform_index: 0,
+            grayscale: false.into(),
+            opacity: 1.,
+            bounds: rect(10., 10., 150., 150.),
+            content_mask: ClipMask::new(rect(10., 10., 150., 150.)),
+            corner_radii: Corners::default(),
+            tile: AtlasTile {
+                texture_id: crate::layer_tile_texture_id(layer_key),
+                tile_id: crate::layer_tile_id(tile_coord),
+                padding: 0,
+                bounds: Bounds {
+                    origin: point(DevicePixels(0), DevicePixels(0)),
+                    size: size(DevicePixels(256), DevicePixels(256)),
+                },
+            },
+        });
+        let prev_tx = scene.push_transform(crate::TransformationMatrix {
+            rotation_scale: [[1., 0.], [0., 1.]],
+            translation: [12., 8.],
+        });
+        let prev_filter = scene.push_color_filter(crate::ColorFilter {
+            rows: [
+                [0.5, 0., 0., 0., 0.],
+                [0., 0.5, 0., 0., 0.],
+                [0., 0., 0.5, 0., 0.],
+                [0., 0., 0., 1., 0.],
+            ],
+        });
+        scene.insert_primitive(quad(rect(20., 20., 40., 40.)));
+        scene.pop_transform(prev_filter);
+        scene.pop_transform(prev_tx);
+        record(&mut scene, ClipOperation::End);
+        record(&mut scene, ClipOperation::End);
+
+        // Sibling rounded clip with neither transforms nor scroll layers.
+        record(&mut scene, ClipOperation::Begin(sibling_shape));
+        scene.insert_primitive(quad(rect(225., 5., 40., 40.)));
+        record(&mut scene, ClipOperation::End);
+        scene.finish();
+
+        // Root holds: scroll layer frame (index 0) + outer clip frame + sibling clip frame.
+        let clip_frames: Vec<_> = scene
+            .layers
+            .frames
+            .iter()
+            .filter(|frame| frame.tile_size == 0)
+            .collect();
+        assert_eq!(clip_frames.len(), 2);
+
+        let outer_child = clip_frames[0].content.scene().expect("outer child");
+        assert_eq!(
+            outer_child
+                .layers
+                .frames
+                .iter()
+                .filter(|f| f.tile_size != 0)
+                .count(),
+            0,
+            "outer clip should not clone scroll layers it does not directly reference"
+        );
+        let inner_child = outer_child
+            .layers
+            .frames
+            .iter()
+            .find(|f| f.key != crate::LayerKey(u32::MAX))
+            .and_then(|f| f.content.scene())
+            .expect("inner child");
+        assert_eq!(
+            inner_child
+                .layers
+                .frames
+                .iter()
+                .filter(|f| f.tile_size != 0 && f.key == layer_key)
+                .count(),
+            1,
+            "inner nested clip must receive its referenced scroll layer frame"
+        );
+        assert!(
+            inner_child.transforms.entries().len() > 1 && inner_child.transforms.has_filters(),
+            "inner nested clip must carry non-identity transform and color filter"
+        );
+        let inner_tx = inner_child.quads[0].transform_index();
+        assert!(!inner_tx.is_identity());
+        assert_eq!(inner_child.transforms.get(inner_tx).translation, [12., 8.]);
+
+        let sibling_child = clip_frames[1].content.scene().expect("sibling child");
+        assert_eq!(
+            sibling_child
+                .layers
+                .frames
+                .iter()
+                .filter(|f| f.tile_size != 0)
+                .count(),
+            0,
+            "sibling clip must not clone unrelated scroll layers"
+        );
+        assert_eq!(
+            sibling_child.transforms.entries().len(),
+            1,
+            "sibling clip without transforms must keep identity TransformTable"
+        );
     }
 
     #[test]
