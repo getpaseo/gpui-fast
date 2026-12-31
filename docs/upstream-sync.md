@@ -175,9 +175,11 @@ unchanged, and a new entry needs as good a reason.
   `PlatformHeadlessRenderer::render_scene_region_to_image` draw one region of
   a frame (the CPU renderer draws only that region; the defaults crop a whole
   frame), so an element screenshot need not draw the window.
-- `gpui_apple`'s `DisplayLinkFrames` has a hidden `fast_tick` method
-  (`fast/display_link_timing.rs`), the link's timestamps, which
-  `gpui_macos` resamples scrolling against.
+- `gpui_apple`'s `DisplayLinkFrames` and `MetalFrames` have hidden `fast_tick`
+  methods (`fast/display_link_timing.rs`) that `gpui_macos` resamples
+  scrolling against. `MetalFrames` also provides hidden
+  `fast_is_silent_since_resume` and `fast_detach_keeping_active` methods for
+  background test-driver fallback on macOS.
 - `RenderImage::memory_bytes` (`fast/image_scaling.rs`) is the image data an
   image holds in memory. A large image is kept encoded while `size()` stays
   that of its source, so a caller budgeting an image cache cannot work it out
@@ -281,14 +283,17 @@ Upstream is [zed-industries/zed](https://github.com/zed-industries/zed). The
 commit our copy was taken from is `zed_commit` in `UPSTREAM`, and
 `import_commit` is our commit holding that copy unchanged.
 
-[zed#67486](https://github.com/zed-industries/zed/pull/67486) and
-[zed#67878](https://github.com/zed-industries/zed/pull/67878), which pace macOS
-windows from the view's `CADisplayLink`, are applied ahead of `zed_commit`.
-`script/check-upstream` counts them as changes of ours. At the first sync that
-passes them, take upstream's side in `gpui_apple/src/display_link.rs`,
-`gpui_apple/src/metal_renderer.rs`, `gpui_macos/src/display_link.rs` and
-`gpui_macos/src/window.rs`, put our hooks back, and delete this paragraph and
-the two `display_link.rs` lines of the allow-list.
+On macOS 14+, `gpui-fast` paces windows with `CAMetalDisplayLink`
+(`MetalFrameSource` / `MetalFrames` and `DisplayLinkMode`) instead of the view
+`CADisplayLink` from [zed#67486](https://github.com/zed-industries/zed/pull/67486)
+and [zed#67878](https://github.com/zed-industries/zed/pull/67878), because
+synchronous `CAMetalLayer::nextDrawable()` stalls for 2-3 refreshes on macOS 27
+when Apple Silicon runs at low clocks. At any sync that touches
+`gpui_apple/src/display_link.rs`, `gpui_apple/src/metal_renderer.rs`,
+`gpui_macos/src/display_link.rs`, or `gpui_macos/src/window.rs`, preserve the
+`CAMetalDisplayLink` path and its `MetalFrames` / `DisplayLinkMode` hooks
+instead of reverting to upstream's `CADisplayLink`. Keep `DisplayLinkFrames`
+and the macOS < 14 `CVDisplayLink` fallback intact.
 
 To take a newer zed:
 

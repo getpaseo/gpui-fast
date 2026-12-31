@@ -22,9 +22,17 @@ impl MetalFrames {
     }
 
     /// Whether the link has delivered neither a tick nor a resume from pause
-    /// within `threshold` seconds of `now`.
+    /// within `threshold` seconds.
     #[doc(hidden)]
-    pub fn fast_is_silent_since_resume(&self, now: f64, threshold: f64) -> bool {
-        self.is_silent_since_resume(now, threshold)
+    pub fn fast_is_silent_since_resume(&self, threshold: f64) -> bool {
+        self.is_silent_since_resume(threshold)
+    }
+
+    /// Detaches the underlying `CAMetalDisplayLink` while preserving logical
+    /// active/paused demand so a background test driver can draw through
+    /// `CAMetalLayer::nextDrawable()`.
+    #[doc(hidden)]
+    pub fn fast_detach_keeping_active(&self) {
+        self.detach_source();
     }
 }

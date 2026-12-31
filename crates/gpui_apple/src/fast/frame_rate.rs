@@ -13,7 +13,7 @@ use crate::display_link::{DisplayLinkFrames, MetalFrames};
 const FLOOR: f32 = 80.;
 
 /// The range asking for `max_fps`, a display's fastest rate.
-pub(crate) fn range(max_fps: f32) -> CAFrameRateRange {
+fn range(max_fps: f32) -> CAFrameRateRange {
     CAFrameRateRange {
         minimum: max_fps.min(FLOOR),
         maximum: max_fps,
@@ -23,7 +23,7 @@ pub(crate) fn range(max_fps: f32) -> CAFrameRateRange {
 
 /// The range asking for `max_fps`, a display's fastest rate, or `None` when
 /// the display reports no positive rate.
-pub(crate) fn range_for_fps(max_fps: isize) -> Option<CAFrameRateRange> {
+fn range_for_fps(max_fps: isize) -> Option<CAFrameRateRange> {
     (max_fps > 0).then(|| range(max_fps as f32))
 }
 

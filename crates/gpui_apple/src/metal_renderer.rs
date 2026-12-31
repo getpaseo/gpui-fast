@@ -572,13 +572,21 @@ impl MetalRenderer {
     }
 
     /// Record whether a `CAMetalDisplayLink` drives the layer. While attached,
-    /// frames only draw into drawables handed out by the link.
+    /// frames only draw into drawables handed out by the link. Calling this
+    /// with `true` while already attached preserves any in-flight drawable.
     pub fn set_display_link_attached(&mut self, attached: bool) {
-        self.display_link_mode = if attached {
-            DisplayLinkMode::Attached { drawable: None }
+        if attached {
+            if matches!(self.display_link_mode, DisplayLinkMode::Detached) {
+                self.display_link_mode = DisplayLinkMode::Attached { drawable: None };
+            }
         } else {
-            DisplayLinkMode::Detached
-        };
+            self.display_link_mode = DisplayLinkMode::Detached;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_display_link_attached(&self) -> bool {
+        matches!(self.display_link_mode, DisplayLinkMode::Attached { .. })
     }
 
     pub fn set_presents_with_transaction(&mut self, presents_with_transaction: bool) {

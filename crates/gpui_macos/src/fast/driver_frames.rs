@@ -7,10 +7,11 @@
 //!
 //! Calling `CAMetalLayer::nextDrawable()` while a `CAMetalDisplayLink` is
 //! attached (even paused) deadlocks on macOS 27. Once silence is confirmed past
-//! the resume grace period, this loop invalidates the link while keeping
-//! logical demand active, switches the renderer to `DisplayLinkMode::Detached`,
-//! and drives frames through `nextDrawable()` on a timer. If AppKit later
-//! re-attaches the link (for example on `windowDidChangeOcclusionState`), the
+//! the resume grace period, this loop asks `MacWindowState` to invalidate the
+//! link while keeping logical demand active and switch the renderer to
+//! `DisplayLinkMode::Detached` under one lock, then drives frames through
+//! `nextDrawable()` on a timer. If AppKit later re-attaches the link (for
+//! example on `windowDidChangeOcclusionState` or `windowDidChangeScreen`), the
 //! loop automatically stands down until the link goes silent again.
 
 use std::{rc::Rc, sync::atomic::Ordering, time::Duration};
@@ -21,6 +22,17 @@ use parking_lot::Mutex;
 use crate::window::{MacWindowState, driver_frame};
 
 const INTERVAL: Duration = Duration::from_millis(16);
+const SILENT_TIMEOUT: f64 = 0.1;
+
+#[derive(Debug, Clone, Copy)]
+struct TickInput {
+    invalidated: bool,
+    closed: bool,
+    attached: bool,
+    active: bool,
+    paused: bool,
+    silent_since_resume: bool,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TickAction {
@@ -30,22 +42,15 @@ enum TickAction {
     DrawDetached,
 }
 
-fn decide_tick(
-    invalidated: bool,
-    closed: bool,
-    attached: bool,
-    active: bool,
-    paused: bool,
-    silent_since_resume: bool,
-) -> TickAction {
-    if invalidated || closed {
+fn decide_tick(input: TickInput) -> TickAction {
+    if input.invalidated || input.closed {
         return TickAction::Exit;
     }
-    if !active || paused {
+    if !input.active || input.paused {
         return TickAction::Wait;
     }
-    if attached {
-        if silent_since_resume {
+    if input.attached {
+        if input.silent_since_resume {
             TickAction::DetachAndDraw
         } else {
             TickAction::Wait
@@ -80,29 +85,22 @@ pub(crate) fn keep_drawing(state: &Rc<Mutex<MacWindowState>>, frames: Option<Rc<
                     break;
                 };
                 let closed = state.lock().closed.load(Ordering::Acquire);
-                let link = frames.debug_state();
-                let silent =
-                    link.attached && crate::fast::scroll_input::is_silent_since_resume(&frames);
-                match decide_tick(
-                    frames.is_invalidated(),
+                let attached = frames.is_attached();
+                let silent_since_resume =
+                    attached && frames.fast_is_silent_since_resume(SILENT_TIMEOUT);
+                match decide_tick(TickInput {
+                    invalidated: frames.is_invalidated(),
                     closed,
-                    link.attached,
-                    link.active,
-                    link.paused,
-                    silent,
-                ) {
+                    attached,
+                    active: frames.is_active(),
+                    paused: frames.is_paused(),
+                    silent_since_resume,
+                }) {
                     TickAction::Exit => break,
                     TickAction::Wait => continue,
                     TickAction::DetachAndDraw => {
-                        // Invalidate CAMetalDisplayLink before switching the
-                        // renderer to `Detached` so `nextDrawable()` never runs
-                        // while the link is still attached to the layer.
-                        frames.detach_keeping_active();
-                        if !frames.is_attached() {
-                            state.lock().renderer.set_display_link_attached(false);
-                        }
-                        let link = frames.debug_state();
-                        if !link.attached && link.active && !link.paused {
+                        let should_draw = state.lock().detach_display_link_keeping_active();
+                        if should_draw {
                             driver_frame(&state, &frames);
                         }
                     }
@@ -117,16 +115,34 @@ pub(crate) fn keep_drawing(state: &Rc<Mutex<MacWindowState>>, frames: Option<Rc<
 
 #[cfg(test)]
 mod tests {
-    use super::{TickAction, decide_tick};
+    use super::{TickAction, TickInput, decide_tick};
+
+    fn active_attached() -> TickInput {
+        TickInput {
+            invalidated: false,
+            closed: false,
+            attached: true,
+            active: true,
+            paused: false,
+            silent_since_resume: false,
+        }
+    }
 
     #[test]
     fn exits_when_invalidated_or_closed() {
         assert_eq!(
-            decide_tick(true, false, true, true, false, true),
+            decide_tick(TickInput {
+                invalidated: true,
+                ..active_attached()
+            }),
             TickAction::Exit
         );
         assert_eq!(
-            decide_tick(false, true, false, true, false, false),
+            decide_tick(TickInput {
+                closed: true,
+                attached: false,
+                ..active_attached()
+            }),
             TickAction::Exit
         );
     }
@@ -134,31 +150,46 @@ mod tests {
     #[test]
     fn waits_when_inactive_paused_or_attached_and_ticking() {
         assert_eq!(
-            decide_tick(false, false, true, false, false, true),
+            decide_tick(TickInput {
+                active: false,
+                silent_since_resume: true,
+                ..active_attached()
+            }),
             TickAction::Wait
         );
         assert_eq!(
-            decide_tick(false, false, true, true, true, true),
+            decide_tick(TickInput {
+                paused: true,
+                silent_since_resume: true,
+                ..active_attached()
+            }),
             TickAction::Wait
         );
         assert_eq!(
-            decide_tick(false, false, false, true, true, true),
+            decide_tick(TickInput {
+                attached: false,
+                paused: true,
+                ..active_attached()
+            }),
             TickAction::Wait
         );
-        assert_eq!(
-            decide_tick(false, false, true, true, false, false),
-            TickAction::Wait
-        );
+        assert_eq!(decide_tick(active_attached()), TickAction::Wait);
     }
 
     #[test]
     fn detaches_silent_attached_link_and_draws_while_detached() {
         assert_eq!(
-            decide_tick(false, false, true, true, false, true),
+            decide_tick(TickInput {
+                silent_since_resume: true,
+                ..active_attached()
+            }),
             TickAction::DetachAndDraw
         );
         assert_eq!(
-            decide_tick(false, false, false, true, false, false),
+            decide_tick(TickInput {
+                attached: false,
+                ..active_attached()
+            }),
             TickAction::DrawDetached
         );
     }

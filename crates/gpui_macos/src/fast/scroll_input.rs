@@ -1,6 +1,6 @@
 //! Scroll events on their way from AppKit to GPUI, through `scroll_resample`.
 //!
-//! Only windows paced by a view display link resample: the frame that takes
+//! Only windows paced by `CAMetalDisplayLink` resample: the frame that takes
 //! the movement is that link's tick. A scroll is dispatched as it arrives while
 //! the link is stopped, and where a native view under the pointer gets it if
 //! GPUI declines it, which only AppKit's own dispatch can do.
@@ -45,15 +45,8 @@ pub(crate) fn now() -> f64 {
 }
 
 /// Whether the link has stopped ticking.
-pub(crate) fn is_silent(frames: &MetalFrames) -> bool {
+fn is_silent(frames: &MetalFrames) -> bool {
     now() - frames.fast_tick().0 > SILENT
-}
-
-/// Whether the link has produced neither a tick nor a resume from pause within
-/// `SILENT` seconds. Used by `driver_frames` so waking an idle link gives it
-/// time to deliver its first tick before falling back to `nextDrawable()`.
-pub(crate) fn is_silent_since_resume(frames: &MetalFrames) -> bool {
-    frames.fast_is_silent_since_resume(now(), SILENT)
 }
 
 /// Takes a view event before the window handles it. Returns whether it was a
@@ -77,8 +70,7 @@ pub(crate) fn take_event(state: &Rc<Mutex<MacWindowState>>, event: *mut AnyObjec
     let Some(PlatformInput::Scroll(scroll)) = input else {
         return false;
     };
-    if !frames.debug_state().active || crate::fast::composition::scroll_reaches_native(state, event)
-    {
+    if !frames.is_active() || crate::fast::composition::scroll_reaches_native(state, event) {
         let held = state.lock().fast_scroll.resampler.flush();
         dispatch(state, held);
         return false;

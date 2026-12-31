@@ -843,9 +843,9 @@ impl MacWindowState {
                 let Some(layer) = self.renderer.layer().map(|layer| layer.retain()) else {
                     return;
                 };
-                crate::fast::frame_rate::follow_screen(frames, self.native_window);
                 let attached = frames.attach(&layer);
                 self.renderer.set_display_link_attached(attached);
+                crate::fast::frame_rate::follow_screen(frames, self.native_window);
             }
             FrameSource::DisplayLink(frame_source) => {
                 if let Some(existing) = frame_source.as_mut() {
@@ -874,6 +874,18 @@ impl MacWindowState {
             FrameSource::DisplayLink(Some(frame_source)) => frame_source.stop(),
             FrameSource::DisplayLink(None) => {}
         }
+    }
+
+    /// Detaches a silent `CAMetalDisplayLink` while keeping logical demand
+    /// active so a background test driver can draw via `nextDrawable()`.
+    /// Returns whether the window is now detached, active, and unpaused.
+    pub(crate) fn detach_display_link_keeping_active(&mut self) -> bool {
+        let FrameSource::Metal(frames) = &self.frame_source else {
+            return false;
+        };
+        frames.fast_detach_keeping_active();
+        self.renderer.set_display_link_attached(false);
+        frames.is_active() && !frames.is_paused()
     }
 
     fn is_maximized(&self) -> bool {
@@ -1103,7 +1115,7 @@ impl MacWindow {
             assert!(!native_view.is_null());
 
             let native_view_ptr = NonNull::new_unchecked(native_view);
-            let mut view_link = None;
+            let mut metal_link = None;
             let state = Rc::new_cyclic(|weak_state| {
                 let frames = MetalFrames::is_available().then(|| {
                     let weak_state = weak_state.clone();
@@ -1118,7 +1130,7 @@ impl MacWindow {
                     None => FrameSource::DisplayLink(None),
                 };
                 let fast_scroll = crate::fast::scroll_input::ScrollInput::new(frames.clone());
-                view_link = frames;
+                metal_link = frames;
                 Mutex::new(MacWindowState {
                     handle,
                     foreground_executor,
@@ -1178,7 +1190,7 @@ impl MacWindow {
                     sheet_parent: None,
                 })
             });
-            let mut window = Self(state, marker, view_link);
+            let mut window = Self(state, marker, metal_link);
             crate::fast::driver_frames::keep_drawing(&window.0, window.2.clone());
 
             (*native_window)
@@ -2168,16 +2180,16 @@ impl PlatformWindow for MacWindow {
     }
 
     fn draw(&self, scene: &gpui::Scene) {
-        if let Some(view_link) = &self.2 {
-            view_link.did_present();
+        if let Some(metal_link) = &self.2 {
+            metal_link.did_present();
         }
         let mut this = self.0.lock();
         this.renderer.draw(scene);
     }
 
     fn draw_composed(&self, scene: gpui::ComposedScene<'_>) {
-        if let Some(view_link) = &self.2 {
-            view_link.did_present();
+        if let Some(metal_link) = &self.2 {
+            metal_link.did_present();
         }
         crate::fast::composition::draw_composed(&self.0, scene)
     }
@@ -2200,8 +2212,8 @@ impl PlatformWindow for MacWindow {
     // GPUI calls this without waking the frame waker when a window only needs
     // a present, so a paused view link must resume here too.
     fn schedule_frame(&self) {
-        if let Some(view_link) = &self.2 {
-            view_link.wake();
+        if let Some(metal_link) = &self.2 {
+            metal_link.wake();
         }
     }
 
@@ -2210,10 +2222,10 @@ impl PlatformWindow for MacWindow {
     }
 
     fn frame_waker(&self) -> Option<Rc<dyn Fn()>> {
-        let view_link = Rc::downgrade(self.2.as_ref()?);
+        let metal_link = Rc::downgrade(self.2.as_ref()?);
         Some(Rc::new(move || {
-            if let Some(view_link) = view_link.upgrade() {
-                view_link.wake();
+            if let Some(metal_link) = metal_link.upgrade() {
+                metal_link.wake();
             }
         }))
     }
@@ -2665,17 +2677,11 @@ extern "C" fn handle_key_equivalent(
     _: Sel,
     native_event: *mut AnyObject,
 ) -> Bool {
-    let handled = handle_key_event(this, native_event, true);
-    // A handled key equivalent never reaches `keyDown:`, so draw for it here.
-    if handled.as_bool() {
-        draw_after_input(this);
-    }
-    handled
+    handle_key_event(this, native_event, true)
 }
 
 extern "C" fn handle_key_down(this: &AnyObject, _: Sel, native_event: *mut AnyObject) {
     handle_key_event(this, native_event, false);
-    draw_after_input(this);
 }
 
 extern "C" fn handle_key_up(this: &AnyObject, _: Sel, native_event: *mut AnyObject) {
@@ -3249,12 +3255,7 @@ fn update_window_scale_factor(window_state: &Rc<Mutex<MacWindowState>>) {
 extern "C" fn window_did_change_screen(this: &AnyObject, _: Sel, _: *mut AnyObject) {
     let window_state = unsafe { get_window_state(this) };
     let mut lock = window_state.as_ref().lock();
-    if matches!(lock.frame_source, FrameSource::DisplayLink(_)) {
-        lock.start_display_link();
-    }
-    if let FrameSource::Metal(frames) = &lock.frame_source {
-        crate::fast::frame_rate::follow_screen(frames, lock.native_window);
-    }
+    lock.start_display_link();
     drop(lock);
     update_window_scale_factor(&window_state);
     report_display_change(&window_state);
@@ -3510,7 +3511,6 @@ fn metal_frame(window_state: &Rc<Mutex<MacWindowState>>, update: &CAMetalDisplay
     };
     lock.renderer.set_frame_drawable(Some(update.drawable()));
     drop(lock);
-    frames.record_tick(update.targetTimestamp());
     frames.begin_frame();
     crate::fast::scroll_input::frame(window_state);
     callback(RequestFrameOptions {
@@ -3520,11 +3520,11 @@ fn metal_frame(window_state: &Rc<Mutex<MacWindowState>>, update: &CAMetalDisplay
     });
     let mut lock = window_state.lock();
     lock.request_frame_callback = Some(callback);
-    // A frame with nothing to draw leaves its drawable unused; releasing it
-    // returns it to the layer.
-    let used_drawable = lock.renderer.set_frame_drawable(None).is_none();
+    // Release an unused drawable back to the layer; presentation tracking uses
+    // `did_present()` uniformly across `metal_frame` and `driver_frame`.
+    lock.renderer.set_frame_drawable(None);
     drop(lock);
-    frames.end_frame(used_drawable);
+    frames.end_frame();
 }
 
 pub(crate) fn driver_frame(window_state: &Rc<Mutex<MacWindowState>>, frames: &Rc<MetalFrames>) {
@@ -3540,12 +3540,7 @@ pub(crate) fn driver_frame(window_state: &Rc<Mutex<MacWindowState>>, frames: &Rc
         ..Default::default()
     });
     window_state.lock().request_frame_callback = Some(callback);
-    frames.end_frame(false);
-}
-
-fn draw_after_input(_this: &AnyObject) {
-    // CAMetalDisplayLink owns layer drawables exclusively; waking the link
-    // delivers the next frame on `needsUpdate:`.
+    frames.end_frame();
 }
 
 extern "C" fn valid_attributes_for_marked_text(_: &AnyObject, _: Sel) -> *mut AnyObject {
