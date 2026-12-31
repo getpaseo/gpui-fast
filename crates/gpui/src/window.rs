@@ -2652,6 +2652,7 @@ impl Window {
             self.visibility_observers
                 .clone()
                 .retain(|callback| callback(visibility, self, cx));
+            crate::fast::image_scaling::window_visibility_changed(self, visibility, cx);
         }
         #[cfg(feature = "profiler")]
         if self.invalidator.is_dirty() || self.needs_present.get() {

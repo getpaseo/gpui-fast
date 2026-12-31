@@ -26,18 +26,27 @@ use std::{
 };
 
 use anyhow::{Context as _, Result};
-use image::{Frame, RgbaImage, imageops::FilterType};
+use image::{Frame, GrayImage, ImageBuffer, LumaA, RgbImage, RgbaImage, imageops::FilterType};
 use smallvec::SmallVec;
 
 use crate::{
-    App, Bounds, DefiniteLength, DevicePixels, EntityId, ImageCacheError, ImageId, Length,
-    ObjectFit, Pixels, RenderImage, Resource, Size, Window, WindowId, size,
+    App, Bounds, DefiniteLength, DevicePixels, EntityId, Image, ImageCacheError, ImageFormat,
+    ImageId, Length, ObjectFit, Pixels, RenderImage, Resource, Size, SvgRenderer, Window, WindowId,
+    WindowVisibility, size,
 };
 
-/// A source with more decoded pixels than this is loaded lazily: 4 MB of
-/// pixels, which decodes in about 15 ms. Icons, avatars and thumbnails stay
-/// eager, so they appear with their view and need no second step.
-pub(crate) const LAZY_MIN_PIXELS: u64 = 1_000_000;
+/// A source with more decoded pixels than this is loaded lazily: 1 MiB of
+/// RGBA pixels (512x512). Icons, avatars and small thumbnails stay eager so
+/// they appear with their view and need no second step, while screenshots
+/// (such as 1200x800 or 3072x1920) stay encoded and decode at display size.
+pub(crate) const LAZY_MIN_PIXELS: u64 = 262_144;
+
+/// Scratch decode buffers at or above this size are allocated directly from the
+/// OS (`mmap` on Unix) so `Drop` returns their pages immediately instead of
+/// leaving freed multi-megabyte regions dirty in the system allocator's large
+/// block cache (e.g. macOS `Malloc Large (empty)`).
+#[cfg(unix)]
+const SCRATCH_MMAP_MIN_BYTES: usize = 1 << 20;
 
 /// The long edge of the variant the loader decodes ahead of the first layout.
 const PREVIEW_EDGE: f32 = 1024.0;
@@ -169,12 +178,43 @@ fn is_animated(bytes: &[u8]) -> bool {
             .is_ok_and(|decoder| decoder.has_animation())
 }
 
+fn resource_hint_key(resource: &Resource) -> u64 {
+    crate::hash(&(0u8, resource))
+}
+
+fn image_hint_key(image_id: u64) -> u64 {
+    crate::hash(&(1u8, image_id))
+}
+
 /// The lazy image for an image the loader has read, if it is a big still one.
 /// `path` is where it was read from, when from a file.
 pub(crate) fn lazy_image(
     bytes: &[u8],
     path: Option<&Path>,
     resource: &Resource,
+) -> Option<Arc<RenderImage>> {
+    lazy_image_for_key(bytes, path, resource_hint_key(resource))
+}
+
+/// Forwarded to by `ImageDecoder::load`: uses lazy display-resolution scaling
+/// for large still `Image` values (such as `data:` URIs or `Image::from_bytes`)
+/// instead of retaining full-resolution RGBA8 bitmaps in memory.
+pub(crate) fn decode_image(
+    source: &Image,
+    svg_renderer: SvgRenderer,
+) -> Result<Arc<RenderImage>, ImageCacheError> {
+    if !matches!(source.format(), ImageFormat::Svg | ImageFormat::Gif)
+        && let Some(image) = lazy_image_for_key(source.bytes(), None, image_hint_key(source.id()))
+    {
+        return Ok(image);
+    }
+    source.to_image_data(svg_renderer).map_err(Into::into)
+}
+
+fn lazy_image_for_key(
+    bytes: &[u8],
+    path: Option<&Path>,
+    hint_key: u64,
 ) -> Option<Arc<RenderImage>> {
     let size = dimensions(bytes)?;
     if (size.width.0.max(0) as u64) * (size.height.0.max(0) as u64) <= LAZY_MIN_PIXELS {
@@ -195,12 +235,7 @@ pub(crate) fn lazy_image(
     // the eager loader decodes the image: at the size the view announced
     // when it asked for the image, or else a preview, which the variant at
     // the display size follows and replaces.
-    let hint = registry()
-        .lock()
-        .unwrap()
-        .hints
-        .get(&crate::hash(resource))
-        .copied();
+    let hint = registry().lock().unwrap().hints.remove(&hint_key);
     let first = match hint {
         Some(hint) => {
             let bounds = Bounds {
@@ -223,7 +258,7 @@ pub(crate) fn lazy_image(
 }
 
 /// Holds one of the `max_jobs` places for decoding that the loader's threads
-/// share with nobody else, so they do not all hold a full-size image at once.
+/// share with nobody else.
 struct DecodePermit;
 
 static PERMITS: (Mutex<usize>, std::sync::Condvar) = (Mutex::new(0), std::sync::Condvar::new());
@@ -243,6 +278,32 @@ impl Drop for DecodePermit {
     fn drop(&mut self) {
         *PERMITS.0.lock().unwrap() -= 1;
         PERMITS.1.notify_one();
+    }
+}
+
+/// Serializes non-streaming full-frame decodes (JPEG, WebP, interlaced PNG,
+/// rotated or 1:1 zoomed images) so multiple large images loading concurrently
+/// do not stack multi-megabyte transient buffers at the same time.
+struct FullFramePermit;
+
+static FULL_FRAME_PERMITS: (Mutex<bool>, std::sync::Condvar) =
+    (Mutex::new(false), std::sync::Condvar::new());
+
+impl FullFramePermit {
+    fn acquire() -> Self {
+        let mut busy = FULL_FRAME_PERMITS.0.lock().unwrap();
+        while *busy {
+            busy = FULL_FRAME_PERMITS.1.wait(busy).unwrap();
+        }
+        *busy = true;
+        Self
+    }
+}
+
+impl Drop for FullFramePermit {
+    fn drop(&mut self) {
+        *FULL_FRAME_PERMITS.0.lock().unwrap() = false;
+        FULL_FRAME_PERMITS.1.notify_one();
     }
 }
 
@@ -328,8 +389,12 @@ pub(crate) fn hint(
         }
         _ => None,
     };
-    let (crate::ImageSource::Resource(resource), Some(width), Some(height)) = (
-        source,
+    let (Some(hint_key), Some(width), Some(height)) = (
+        match source {
+            crate::ImageSource::Resource(resource) => Some(resource_hint_key(resource)),
+            crate::ImageSource::Image(image) => Some(image_hint_key(image.id())),
+            _ => None,
+        },
         absolute(&style_size.width),
         absolute(&style_size.height),
     ) else {
@@ -337,7 +402,7 @@ pub(crate) fn hint(
     };
     let scale = window.scale_factor();
     registry().lock().unwrap().hints.insert(
-        crate::hash(resource),
+        hint_key,
         Hint {
             size: size(width, height),
             fit: fit_code(fit),
@@ -605,6 +670,39 @@ impl Variants {
         }
     }
 
+    /// Releases offscreen variants older than `min_age` regardless of budget.
+    fn evict_offscreen(&mut self, now: Instant, min_age: Duration) -> Vec<Arc<RenderImage>> {
+        let doomed: Vec<Key> = self
+            .entries
+            .iter()
+            .filter(|(_, entry)| {
+                !matches!(entry.state, State::Pending)
+                    && now.saturating_duration_since(entry.last_used) >= min_age
+                    && !self.is_on_screen(entry.id)
+            })
+            .map(|(key, _)| *key)
+            .collect();
+        doomed
+            .into_iter()
+            .filter_map(|key| self.remove(key))
+            .collect()
+    }
+
+    fn drop_source(&mut self, source_id: ImageId) {
+        let keys: Vec<Key> = self
+            .entries
+            .keys()
+            .copied()
+            .filter(|key| key.0 == source_id)
+            .collect();
+        for key in keys {
+            self.remove(key);
+        }
+        self.queue.retain(|job| job.source_id != source_id);
+        self.waiting.remove(&source_id);
+        self.requested.remove(&source_id);
+    }
+
     fn variant_ids(&self, source_id: ImageId) -> Vec<ImageId> {
         self.entries
             .iter()
@@ -619,8 +717,86 @@ fn next_id() -> usize {
     RenderImage::new(SmallVec::new()).id.0
 }
 
-/// Decodes `source` and shrinks it to `target`, in BGRA order. An image
-/// without transparency is shrunk as RGB, which saves the 4/3 copy at full size.
+/// Temporary buffer for non-streaming full-frame decodes. On Unix, buffers at
+/// or above `SCRATCH_MMAP_MIN_BYTES` are backed by anonymous `mmap` so `Drop`
+/// immediately `munmap`s the physical pages back to the kernel instead of
+/// leaving multi-megabyte freed blocks dirty in the system allocator's large
+/// entry cache.
+enum ScratchBuf {
+    #[cfg(unix)]
+    Mmap {
+        ptr: *mut u8,
+        len: usize,
+    },
+    Heap(Vec<u8>),
+}
+
+impl ScratchBuf {
+    fn alloc(len: usize) -> Result<Self> {
+        #[cfg(unix)]
+        if len >= SCRATCH_MMAP_MIN_BYTES {
+            // SAFETY: Anonymous private mapping with kernel-chosen address;
+            // `len > 0` and checked against `MAP_FAILED` before use.
+            let ptr = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    len,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_PRIVATE | libc::MAP_ANON,
+                    -1,
+                    0,
+                )
+            };
+            if ptr != libc::MAP_FAILED {
+                return Ok(Self::Mmap {
+                    ptr: ptr.cast(),
+                    len,
+                });
+            }
+        }
+        let mut buf = Vec::new();
+        buf.try_reserve_exact(len)
+            .context("allocating image decode buffer")?;
+        buf.resize(len, 0);
+        Ok(Self::Heap(buf))
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            #[cfg(unix)]
+            Self::Mmap { ptr, len } => {
+                // SAFETY: `ptr` points to `len` valid, initialized bytes from `mmap`.
+                unsafe { std::slice::from_raw_parts(*ptr, *len) }
+            }
+            Self::Heap(buf) => buf.as_slice(),
+        }
+    }
+
+    fn as_mut_slice(&mut self) -> &mut [u8] {
+        match self {
+            #[cfg(unix)]
+            Self::Mmap { ptr, len } => {
+                // SAFETY: `&mut self` guarantees exclusive access to the `mmap` range.
+                unsafe { std::slice::from_raw_parts_mut(*ptr, *len) }
+            }
+            Self::Heap(buf) => buf.as_mut_slice(),
+        }
+    }
+}
+
+impl Drop for ScratchBuf {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if let Self::Mmap { ptr, len } = *self {
+            // SAFETY: `ptr` and `len` came directly from `libc::mmap` in `ScratchBuf::alloc`.
+            unsafe {
+                libc::munmap(ptr.cast(), len);
+            }
+        }
+    }
+}
+
+/// Decodes `source` and shrinks it to `target`, in BGRA order.
 fn build(source: &Source, target: Size<DevicePixels>) -> Result<RgbaImage> {
     let bytes: std::borrow::Cow<[u8]> = match source {
         Source::Path(path) => std::fs::read(path)
@@ -632,17 +808,385 @@ fn build(source: &Source, target: Size<DevicePixels>) -> Result<RgbaImage> {
 }
 
 /// `build` from encoded bytes.
+///
+/// Non-interlaced PNGs being shrunk by at least 2x are decoded and
+/// block-averaged one scanline at a time without ever allocating a full-size
+/// source image buffer. Other formats decode into an OS-reclaimable
+/// `ScratchBuf` under `FullFramePermit`, block-average directly from it, and
+/// release the full-resolution scratch pages before finishing the resize.
 fn build_from(bytes: &[u8], target: Size<DevicePixels>) -> Result<RgbaImage> {
-    let mut decoder = image::ImageReader::new(Cursor::new(bytes))
-        .with_guessed_format()?
-        .into_decoder()
-        .context("creating image decoder")?;
+    let reader = image::ImageReader::new(Cursor::new(bytes)).with_guessed_format()?;
+    let format = reader.format();
+    let mut decoder = reader.into_decoder().context("creating image decoder")?;
     let orientation =
         image::ImageDecoder::orientation(&mut decoder).context("reading decoder's orientation")?;
-    let mut decoded = image::DynamicImage::from_decoder(decoder).context("decoding image")?;
-    decoded.apply_orientation(orientation);
-    let (width, height) = (target.width.0 as u32, target.height.0 as u32);
-    let mut out = if decoded.color().has_alpha() {
+    let (target_w, target_h) = (target.width.0.max(1) as u32, target.height.0.max(1) as u32);
+
+    if format == Some(image::ImageFormat::Png)
+        && orientation == image::metadata::Orientation::NoTransforms
+        && let Some(out) = try_build_png_streaming(bytes, target_w, target_h)
+    {
+        return Ok(out);
+    }
+
+    let (raw_w, raw_h) = image::ImageDecoder::dimensions(&decoder);
+    let color_type = image::ImageDecoder::color_type(&decoder);
+    let total_bytes = image::ImageDecoder::total_bytes(&decoder);
+
+    let mut out = if matches!(color_type, image::ColorType::Rgb8 | image::ColorType::Rgba8)
+        && let Ok(total_bytes) = usize::try_from(total_bytes)
+        && raw_w > 0
+        && raw_h > 0
+    {
+        decode_via_scratch(
+            decoder,
+            raw_w,
+            raw_h,
+            color_type,
+            total_bytes,
+            orientation,
+            target_w,
+            target_h,
+        )?
+    } else {
+        let _full_frame = FullFramePermit::acquire();
+        let mut decoded = image::DynamicImage::from_decoder(decoder).context("decoding image")?;
+        decoded.apply_orientation(orientation);
+        shrink_dynamic(decoded, target_w, target_h)
+    };
+
+    swap_rb(&mut out);
+    Ok(out)
+}
+
+fn swap_rb(image: &mut RgbaImage) {
+    for pixel in image.chunks_exact_mut(4) {
+        pixel.swap(0, 2);
+    }
+}
+
+fn unpremultiply_rgba(image: &mut RgbaImage) {
+    for pixel in image.pixels_mut() {
+        let alpha = u32::from(pixel.0[3]);
+        if alpha != 0 && alpha != 255 {
+            for channel in &mut pixel.0[..3] {
+                *channel = ((u32::from(*channel) * 255 + alpha / 2) / alpha).min(255) as u8;
+            }
+        }
+    }
+}
+
+fn orientation_swaps_axes(orientation: image::metadata::Orientation) -> bool {
+    matches!(
+        orientation,
+        image::metadata::Orientation::Rotate90
+            | image::metadata::Orientation::Rotate270
+            | image::metadata::Orientation::Rotate90FlipH
+            | image::metadata::Orientation::Rotate270FlipH
+    )
+}
+
+fn accumulate_opaque_row<const C: usize>(row: &[u8], factor: usize, sums: &mut [u32]) {
+    for (x, block) in row.chunks_exact(factor * C).enumerate() {
+        let dst = &mut sums[x * C..x * C + C];
+        for pixel in block.chunks_exact(C) {
+            for channel in 0..C {
+                dst[channel] += u32::from(pixel[channel]);
+            }
+        }
+    }
+}
+
+fn accumulate_premul_alpha_row<const C: usize>(
+    row: &[u8],
+    factor: usize,
+    sums: &mut [u32],
+    any_transparent: &mut bool,
+) {
+    let alpha_index = C - 1;
+    for (x, block) in row.chunks_exact(factor * C).enumerate() {
+        let dst = &mut sums[x * C..x * C + C];
+        for pixel in block.chunks_exact(C) {
+            let alpha = u32::from(pixel[alpha_index]);
+            if alpha == 255 {
+                for channel in 0..alpha_index {
+                    dst[channel] += u32::from(pixel[channel]);
+                }
+                dst[alpha_index] += 255;
+            } else {
+                *any_transparent = true;
+                for channel in 0..alpha_index {
+                    dst[channel] += (u32::from(pixel[channel]) * alpha + 127) / 255;
+                }
+                dst[alpha_index] += alpha;
+            }
+        }
+    }
+}
+
+fn finalize_averaged_row(out_row: &mut [u8], sums: &[u32], area: u32) {
+    for (value, sum) in out_row.iter_mut().zip(sums) {
+        *value = ((sum + area / 2) / area) as u8;
+    }
+}
+
+fn stream_png_blocks<const C: usize>(
+    reader: &mut png::Reader<Cursor<&[u8]>>,
+    out_w: usize,
+    out_h: usize,
+    factor: u32,
+    premultiply_alpha: bool,
+) -> Option<(Vec<u8>, bool)> {
+    let factor_usize = factor as usize;
+    let area = factor * factor;
+    let row_bytes = out_w * factor_usize * C;
+    let mut averaged = vec![0u8; out_w * out_h * C];
+    let mut sums = vec![0u32; out_w * C];
+    let mut any_transparent = false;
+    for out_row in averaged.chunks_exact_mut(out_w * C) {
+        sums.fill(0);
+        for _ in 0..factor_usize {
+            let row = reader.next_row().ok()??;
+            let src = row.data().get(..row_bytes)?;
+            if premultiply_alpha {
+                accumulate_premul_alpha_row::<C>(
+                    src,
+                    factor_usize,
+                    &mut sums,
+                    &mut any_transparent,
+                );
+            } else {
+                accumulate_opaque_row::<C>(src, factor_usize, &mut sums);
+            }
+        }
+        finalize_averaged_row(out_row, &sums, area);
+    }
+    Some((averaged, any_transparent))
+}
+
+fn resize_if_needed<P>(
+    buffer: ImageBuffer<P, Vec<u8>>,
+    target_w: u32,
+    target_h: u32,
+) -> ImageBuffer<P, Vec<u8>>
+where
+    P: image::Pixel<Subpixel = u8> + 'static,
+{
+    if buffer.dimensions() == (target_w, target_h) {
+        buffer
+    } else {
+        image::imageops::resize(&buffer, target_w, target_h, FilterType::Lanczos3)
+    }
+}
+
+/// Decodes a non-interlaced PNG row-by-row, accumulating block averages on the
+/// fly so a large PNG (e.g. 3072x1920 shown at 434x220) never allocates a
+/// full-resolution pixel buffer. Returns `None` when the PNG is interlaced,
+/// does not shrink by at least 2x, or fails to stream cleanly so callers fall
+/// back to the general decoder.
+fn try_build_png_streaming(bytes: &[u8], target_w: u32, target_h: u32) -> Option<RgbaImage> {
+    let mut decoder =
+        png::Decoder::new_with_limits(Cursor::new(bytes), png::Limits { bytes: usize::MAX });
+    decoder.set_transformations(png::Transformations::normalize_to_color8());
+    decoder.set_ignore_text_chunk(true);
+    let mut reader = decoder.read_info().ok()?;
+    let info = reader.info();
+    if info.interlaced {
+        return None;
+    }
+    let (src_w, src_h) = (info.width, info.height);
+    let factor = (src_w / target_w.max(1)).min(src_h / target_h.max(1));
+    if factor < 2 {
+        return None;
+    }
+    let (color_type, bit_depth) = reader.output_color_type();
+    if bit_depth != png::BitDepth::Eight {
+        return None;
+    }
+    let out_w = (src_w / factor) as usize;
+    let out_h = (src_h / factor) as usize;
+    if out_w == 0 || out_h == 0 {
+        return None;
+    }
+
+    let mut out = match color_type {
+        png::ColorType::Rgb => {
+            let (averaged, _) = stream_png_blocks::<3>(&mut reader, out_w, out_h, factor, false)?;
+            let averaged: RgbImage = ImageBuffer::from_raw(out_w as u32, out_h as u32, averaged)?;
+            let resized = resize_if_needed(averaged, target_w, target_h);
+            image::DynamicImage::ImageRgb8(resized).into_rgba8()
+        }
+        png::ColorType::Rgba => {
+            let (averaged, any_transparent) =
+                stream_png_blocks::<4>(&mut reader, out_w, out_h, factor, true)?;
+            let averaged: RgbaImage = ImageBuffer::from_raw(out_w as u32, out_h as u32, averaged)?;
+            let mut resized = resize_if_needed(averaged, target_w, target_h);
+            if any_transparent {
+                unpremultiply_rgba(&mut resized);
+            }
+            resized
+        }
+        png::ColorType::Grayscale => {
+            let (averaged, _) = stream_png_blocks::<1>(&mut reader, out_w, out_h, factor, false)?;
+            let averaged: GrayImage = ImageBuffer::from_raw(out_w as u32, out_h as u32, averaged)?;
+            let resized = resize_if_needed(averaged, target_w, target_h);
+            image::DynamicImage::ImageLuma8(resized).into_rgba8()
+        }
+        png::ColorType::GrayscaleAlpha => {
+            let (averaged, any_transparent) =
+                stream_png_blocks::<2>(&mut reader, out_w, out_h, factor, true)?;
+            let averaged: ImageBuffer<LumaA<u8>, Vec<u8>> =
+                ImageBuffer::from_raw(out_w as u32, out_h as u32, averaged)?;
+            let resized = resize_if_needed(averaged, target_w, target_h);
+            let mut rgba = image::DynamicImage::ImageLumaA8(resized).into_rgba8();
+            if any_transparent {
+                unpremultiply_rgba(&mut rgba);
+            }
+            rgba
+        }
+        png::ColorType::Indexed => return None,
+    };
+
+    swap_rb(&mut out);
+    Some(out)
+}
+
+fn decode_via_scratch<D: image::ImageDecoder>(
+    decoder: D,
+    raw_w: u32,
+    raw_h: u32,
+    color_type: image::ColorType,
+    total_bytes: usize,
+    orientation: image::metadata::Orientation,
+    target_w: u32,
+    target_h: u32,
+) -> Result<RgbaImage> {
+    let permit = FullFramePermit::acquire();
+    let mut scratch = ScratchBuf::alloc(total_bytes)?;
+    decoder
+        .read_image(scratch.as_mut_slice())
+        .context("decoding image")?;
+
+    let (raw_target_w, raw_target_h) = if orientation_swaps_axes(orientation) {
+        (target_h, target_w)
+    } else {
+        (target_w, target_h)
+    };
+    let factor = (raw_w / raw_target_w.max(1)).min(raw_h / raw_target_h.max(1));
+
+    if factor >= 2 {
+        match color_type {
+            image::ColorType::Rgb8 => {
+                let averaged = block_average_rgb_slice(scratch.as_slice(), raw_w, raw_h, factor);
+                drop(scratch);
+                drop(permit);
+                let mut dynamic = image::DynamicImage::ImageRgb8(averaged);
+                dynamic.apply_orientation(orientation);
+                let rgb = dynamic.into_rgb8();
+                let resized = if rgb.dimensions() == (target_w, target_h) {
+                    rgb
+                } else {
+                    image::imageops::resize(&rgb, target_w, target_h, FilterType::Lanczos3)
+                };
+                return Ok(image::DynamicImage::ImageRgb8(resized).into_rgba8());
+            }
+            image::ColorType::Rgba8 => {
+                let (averaged, any_transparent) =
+                    block_average_rgba_premul_slice(scratch.as_slice(), raw_w, raw_h, factor);
+                drop(scratch);
+                drop(permit);
+                let mut dynamic = image::DynamicImage::ImageRgba8(averaged);
+                dynamic.apply_orientation(orientation);
+                let rgba = dynamic.into_rgba8();
+                let mut resized = if rgba.dimensions() == (target_w, target_h) {
+                    rgba
+                } else {
+                    image::imageops::resize(&rgba, target_w, target_h, FilterType::Lanczos3)
+                };
+                if any_transparent {
+                    unpremultiply_rgba(&mut resized);
+                }
+                return Ok(resized);
+            }
+            _ => {}
+        }
+    }
+
+    if orientation == image::metadata::Orientation::NoTransforms
+        && (target_w < raw_w || target_h < raw_h)
+    {
+        match color_type {
+            image::ColorType::Rgb8 => {
+                if let Some(view) =
+                    ImageBuffer::<image::Rgb<u8>, &[u8]>::from_raw(raw_w, raw_h, scratch.as_slice())
+                {
+                    let resized =
+                        image::imageops::resize(&view, target_w, target_h, FilterType::Lanczos3);
+                    drop(scratch);
+                    drop(permit);
+                    return Ok(image::DynamicImage::ImageRgb8(resized).into_rgba8());
+                }
+            }
+            image::ColorType::Rgba8 => {
+                let has_alpha = scratch
+                    .as_slice()
+                    .chunks_exact(4)
+                    .any(|pixel| pixel[3] != 255);
+                if has_alpha {
+                    for pixel in scratch.as_mut_slice().chunks_exact_mut(4) {
+                        let alpha = u32::from(pixel[3]);
+                        if alpha != 255 {
+                            for channel in &mut pixel[..3] {
+                                *channel = ((u32::from(*channel) * alpha + 127) / 255) as u8;
+                            }
+                        }
+                    }
+                }
+                if let Some(view) = ImageBuffer::<image::Rgba<u8>, &[u8]>::from_raw(
+                    raw_w,
+                    raw_h,
+                    scratch.as_slice(),
+                ) {
+                    let mut resized =
+                        image::imageops::resize(&view, target_w, target_h, FilterType::Lanczos3);
+                    drop(scratch);
+                    drop(permit);
+                    if has_alpha {
+                        unpremultiply_rgba(&mut resized);
+                    }
+                    return Ok(resized);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // 1:1 full-size or rotated without >=2x downscale.
+    let mut dynamic = match color_type {
+        image::ColorType::Rgb8 => {
+            let owned = scratch.as_slice().to_vec();
+            drop(scratch);
+            drop(permit);
+            image::DynamicImage::ImageRgb8(
+                ImageBuffer::from_raw(raw_w, raw_h, owned).context("invalid RGB8 buffer")?,
+            )
+        }
+        image::ColorType::Rgba8 => {
+            let owned = scratch.as_slice().to_vec();
+            drop(scratch);
+            drop(permit);
+            image::DynamicImage::ImageRgba8(
+                ImageBuffer::from_raw(raw_w, raw_h, owned).context("invalid RGBA8 buffer")?,
+            )
+        }
+        _ => unreachable!(),
+    };
+    dynamic.apply_orientation(orientation);
+    Ok(shrink_dynamic(dynamic, target_w, target_h))
+}
+
+fn shrink_dynamic(decoded: image::DynamicImage, width: u32, height: u32) -> RgbaImage {
+    if decoded.color().has_alpha() {
         let buffer = decoded.into_rgba8();
         if width < buffer.width() || height < buffer.height() {
             shrink_with_alpha(buffer, width, height)
@@ -657,11 +1201,61 @@ fn build_from(bytes: &[u8], target: Size<DevicePixels>) -> Result<RgbaImage> {
             buffer
         };
         image::DynamicImage::ImageRgb8(buffer).into_rgba8()
-    };
-    for pixel in out.chunks_exact_mut(4) {
-        pixel.swap(0, 2);
     }
-    Ok(out)
+}
+
+fn block_average_slice<const C: usize>(
+    source: &[u8],
+    src_w: u32,
+    src_h: u32,
+    factor: u32,
+    premultiply_alpha: bool,
+) -> (Vec<u8>, u32, u32, bool) {
+    let factor_usize = factor as usize;
+    let width = src_w as usize / factor_usize;
+    let height = src_h as usize / factor_usize;
+    let stride = src_w as usize * C;
+    let area = factor * factor;
+    let mut out = vec![0u8; width * height * C];
+    let mut sums = vec![0u32; width * C];
+    let mut any_transparent = false;
+    for (y, out_row) in out.chunks_exact_mut(width * C).enumerate() {
+        sums.fill(0);
+        for dy in 0..factor_usize {
+            let row = &source[(y * factor_usize + dy) * stride..][..width * factor_usize * C];
+            if premultiply_alpha {
+                accumulate_premul_alpha_row::<C>(
+                    row,
+                    factor_usize,
+                    &mut sums,
+                    &mut any_transparent,
+                );
+            } else {
+                accumulate_opaque_row::<C>(row, factor_usize, &mut sums);
+            }
+        }
+        finalize_averaged_row(out_row, &sums, area);
+    }
+    (out, width as u32, height as u32, any_transparent)
+}
+
+fn block_average_rgb_slice(source: &[u8], src_w: u32, src_h: u32, factor: u32) -> RgbImage {
+    let (out, width, height, _) = block_average_slice::<3>(source, src_w, src_h, factor, false);
+    ImageBuffer::from_raw(width, height, out).expect("the buffer holds width x height pixels")
+}
+
+fn block_average_rgba_premul_slice(
+    source: &[u8],
+    src_w: u32,
+    src_h: u32,
+    factor: u32,
+) -> (RgbaImage, bool) {
+    let (out, width, height, any_transparent) =
+        block_average_slice::<4>(source, src_w, src_h, factor, true);
+    (
+        ImageBuffer::from_raw(width, height, out).expect("the buffer holds width x height pixels"),
+        any_transparent,
+    )
 }
 
 /// Shrinks to `width` x `height`: an exact average over whole blocks down to
@@ -678,9 +1272,9 @@ where
     if factor >= 2 {
         let averaged = block_average(&buffer, factor);
         drop(buffer);
-        image::imageops::resize(&averaged, width, height, FilterType::Lanczos3)
+        resize_if_needed(averaged, width, height)
     } else {
-        image::imageops::resize(&buffer, width, height, FilterType::Lanczos3)
+        resize_if_needed(buffer, width, height)
     }
 }
 
@@ -698,14 +1292,7 @@ fn shrink_with_alpha(mut buffer: RgbaImage, width: u32, height: u32) -> RgbaImag
         }
     }
     let mut resized = shrink(buffer, width, height);
-    for pixel in resized.pixels_mut() {
-        let alpha = u32::from(pixel.0[3]);
-        if alpha != 0 && alpha != 255 {
-            for channel in &mut pixel.0[..3] {
-                *channel = ((u32::from(*channel) * 255 + alpha / 2) / alpha).min(255) as u8;
-            }
-        }
-    }
+    unpremultiply_rgba(&mut resized);
     resized
 }
 
@@ -933,6 +1520,58 @@ pub(crate) fn variant_ids(data: &RenderImage) -> Vec<ImageId> {
     }
 }
 
+/// Forwarded to by `App::drop_image`: releases registry state (`entries`,
+/// `Source::Bytes` clones, pending jobs, waiting views) for a lazy source once
+/// its tiles have been removed from all windows.
+pub(crate) struct DropSourceGuard(Option<ImageId>);
+
+impl DropSourceGuard {
+    pub(crate) fn new(data: &RenderImage) -> Self {
+        Self(matches!(data.fast_lazy, Some(Lazy::Source { .. })).then_some(data.id))
+    }
+}
+
+impl Drop for DropSourceGuard {
+    fn drop(&mut self) {
+        if let Some(source_id) = self.0 {
+            registry().lock().unwrap().drop_source(source_id);
+        }
+    }
+}
+
+/// Forwarded to by `fast::idle_trim::release`: releases cold offscreen
+/// variants when a window has been idle even if no new images are painting.
+pub(crate) fn trim_idle(window: &mut Window, cx: &mut App) {
+    evict_offscreen_for_window(window, cx, RECENT);
+}
+
+/// Forwarded to by `Window::refresh_visibility`: immediately releases cold
+/// offscreen variants when a window hides while keeping `on_screen` variants so
+/// restoring the window renders cleanly without blank frames.
+pub(crate) fn window_visibility_changed(
+    window: &mut Window,
+    visibility: WindowVisibility,
+    cx: &mut App,
+) {
+    if visibility == WindowVisibility::Hidden {
+        evict_offscreen_for_window(window, cx, Duration::ZERO);
+    }
+}
+
+fn evict_offscreen_for_window(window: &mut Window, cx: &mut App, min_age: Duration) {
+    let released = {
+        let mut registry = registry().lock().unwrap();
+        let thread = std::thread::current().id();
+        registry
+            .on_screen
+            .retain(|(from, id), _| *from != thread || cx.windows.contains_key(*id));
+        registry.evict_offscreen(Instant::now(), min_age)
+    };
+    for image in released {
+        cx.drop_image(image, Some(window));
+    }
+}
+
 /// The variants the calling thread's windows paint, for tests.
 #[cfg(test)]
 pub(crate) fn on_screen_ids() -> Vec<ImageId> {
@@ -962,8 +1601,9 @@ pub(crate) fn all_variant_ids() -> Vec<ImageId> {
 #[cfg(test)]
 mod tests {
     use super::{
-        BUDGET, Hint, IDLE, Key, LAZY_MIN_PIXELS, Lazy, RECENT, Source, State, Variants, fit_code,
-        lazy_image, registry, target_size,
+        BUDGET, Hint, IDLE, Key, LAZY_MIN_PIXELS, Lazy, RECENT, Source, State, Variants,
+        build_from, fit_code, lazy_image, registry, resource_hint_key, shrink, shrink_with_alpha,
+        swap_rb, target_size, try_build_png_streaming,
     };
     use crate::{DevicePixels, EntityId, ImageId, Pixels, Size, px, size};
     use std::{
@@ -1032,14 +1672,17 @@ mod tests {
 
     #[test]
     fn only_sources_above_the_threshold_are_lazy() {
-        assert_eq!(LAZY_MIN_PIXELS, 1_000_000);
-        assert!(lazy_image(&png(1000, 1000), None, &resource()).is_none());
+        assert_eq!(LAZY_MIN_PIXELS, 262_144);
+        assert!(lazy_image(&png(512, 512), None, &resource()).is_none());
         assert!(lazy_image(&png(200, 150), None, &resource()).is_none());
-        let big = lazy_image(&png(1001, 1000), None, &resource()).expect("above the threshold");
-        assert_eq!(big.size(0), device(1001, 1000));
+        let big = lazy_image(&png(513, 512), None, &resource()).expect("above the threshold");
+        assert_eq!(big.size(0), device(513, 512));
         assert_eq!(big.frame_count(), 1);
         assert!(big.as_bytes(0).is_none());
         assert!(matches!(big.fast_lazy, Some(Lazy::Source { .. })));
+        let screenshot =
+            lazy_image(&png(1200, 800), None, &resource()).expect("1200x800 screenshot is lazy");
+        assert_eq!(screenshot.size(0), device(1200, 800));
         // Garbage and non-images stay with upstream's path.
         assert!(lazy_image(b"not an image", None, &resource()).is_none());
     }
@@ -1112,7 +1755,7 @@ mod tests {
         let resource =
             crate::Resource::Path(std::path::PathBuf::from("/nonexistent/hinted.png").into());
         registry().lock().unwrap().hints.insert(
-            crate::hash(&resource),
+            resource_hint_key(&resource),
             Hint {
                 size: logical(100., 100.),
                 fit: fit_code(&crate::ObjectFit::Fill),
@@ -1307,8 +1950,147 @@ mod tests {
                 opaque.put_pixel(x, y, image::Rgba([255, 0, 0, 0]));
             }
         }
-        let small = super::shrink_with_alpha(opaque, 40, 30);
+        let small = shrink_with_alpha(opaque, 40, 30);
         assert_eq!(small.get_pixel(30, 15).0, [10, 20, 30, 255]);
         assert_eq!(small.get_pixel(5, 15).0[3], 0);
+    }
+
+    #[test]
+    fn streaming_png_downscale_matches_full_decode_for_rgb_and_rgba() {
+        // 3072x1920 RGB8 at 1x (384x240, exact factor=8) and 2x Retina (768x480, factor=4).
+        let rgb = image::RgbImage::from_fn(3072, 1920, |x, y| {
+            image::Rgb([((x / 8) % 256) as u8, ((y / 8) % 256) as u8, 120])
+        });
+        let mut rgb_png = Vec::new();
+        image::DynamicImage::ImageRgb8(rgb.clone())
+            .write_to(
+                &mut std::io::Cursor::new(&mut rgb_png),
+                image::ImageFormat::Png,
+            )
+            .unwrap();
+
+        for (target_w, target_h) in [(384, 240), (768, 480), (500, 312)] {
+            let streamed = try_build_png_streaming(&rgb_png, target_w, target_h)
+                .expect("non-interlaced PNG with factor >= 2 must use streaming decoder");
+            assert_eq!(streamed.dimensions(), (target_w, target_h));
+            let via_build = build_from(&rgb_png, device(target_w as i32, target_h as i32)).unwrap();
+            assert_eq!(streamed.as_raw(), via_build.as_raw());
+
+            // Compare against the reference full-frame shrink path.
+            let mut expected =
+                image::DynamicImage::ImageRgb8(shrink(rgb.clone(), target_w, target_h))
+                    .into_rgba8();
+            swap_rb(&mut expected);
+            assert_eq!(streamed.dimensions(), expected.dimensions());
+            for (a, b) in streamed.as_raw().iter().zip(expected.as_raw()) {
+                assert!(
+                    a.abs_diff(*b) <= 1,
+                    "streaming RGB8 output diverged from reference shrink: {a} vs {b}"
+                );
+            }
+        }
+
+        // Translucent RGBA8: transparent half must not bleed color into opaque half.
+        let mut rgba = image::RgbaImage::from_pixel(400, 300, image::Rgba([10, 20, 30, 255]));
+        for y in 0..300 {
+            for x in 0..200 {
+                rgba.put_pixel(x, y, image::Rgba([255, 0, 0, 0]));
+            }
+        }
+        let mut rgba_png = Vec::new();
+        image::DynamicImage::ImageRgba8(rgba.clone())
+            .write_to(
+                &mut std::io::Cursor::new(&mut rgba_png),
+                image::ImageFormat::Png,
+            )
+            .unwrap();
+        let streamed = try_build_png_streaming(&rgba_png, 50, 38)
+            .expect("translucent PNG with factor >= 2 must stream");
+        // BGRA order: [30, 20, 10, 255] on the opaque right half.
+        assert_eq!(streamed.get_pixel(40, 19).0, [30, 20, 10, 255]);
+        assert_eq!(streamed.get_pixel(5, 19).0[3], 0);
+
+        // When target is > 50% of source (factor < 2), streaming returns None and build_from falls back.
+        assert!(try_build_png_streaming(&rgba_png, 300, 225).is_none());
+        let zoomed = build_from(&rgba_png, device(300, 225)).unwrap();
+        assert_eq!(zoomed.dimensions(), (300, 225));
+        assert_eq!(zoomed.get_pixel(250, 112).0, [30, 20, 10, 255]);
+
+        // Grayscale and GrayscaleAlpha PNGs also stream cleanly.
+        let gray = image::GrayImage::from_pixel(400, 300, image::Luma([180]));
+        let mut gray_png = Vec::new();
+        image::DynamicImage::ImageLuma8(gray)
+            .write_to(
+                &mut std::io::Cursor::new(&mut gray_png),
+                image::ImageFormat::Png,
+            )
+            .unwrap();
+        let streamed_gray =
+            try_build_png_streaming(&gray_png, 100, 75).expect("grayscale PNG must stream");
+        assert_eq!(streamed_gray.get_pixel(50, 37).0, [180, 180, 180, 255]);
+
+        let mut gray_alpha = image::ImageBuffer::<image::LumaA<u8>, Vec<u8>>::from_pixel(
+            400,
+            300,
+            image::LumaA([160, 255]),
+        );
+        for y in 0..300 {
+            for x in 0..200 {
+                gray_alpha.put_pixel(x, y, image::LumaA([255, 0]));
+            }
+        }
+        let mut gray_alpha_png = Vec::new();
+        image::DynamicImage::ImageLumaA8(gray_alpha)
+            .write_to(
+                &mut std::io::Cursor::new(&mut gray_alpha_png),
+                image::ImageFormat::Png,
+            )
+            .unwrap();
+        let streamed_ga = try_build_png_streaming(&gray_alpha_png, 100, 75)
+            .expect("grayscale+alpha PNG must stream");
+        assert_eq!(streamed_ga.get_pixel(80, 37).0, [160, 160, 160, 255]);
+        assert_eq!(streamed_ga.get_pixel(10, 37).0[3], 0);
+    }
+
+    #[test]
+    fn non_streaming_jpeg_downscale_via_scratch_produces_expected_bgra() {
+        let rgb = image::RgbImage::from_pixel(1600, 1200, image::Rgb([20, 140, 220]));
+        let mut jpeg = Vec::new();
+        image::DynamicImage::ImageRgb8(rgb)
+            .write_to(
+                &mut std::io::Cursor::new(&mut jpeg),
+                image::ImageFormat::Jpeg,
+            )
+            .unwrap();
+        let out = build_from(&jpeg, device(200, 150)).expect("JPEG decode via scratch");
+        assert_eq!(out.dimensions(), (200, 150));
+        // BGRA order: B~220, G~140, R~20, A=255 (within JPEG chroma tolerance).
+        let px = out.get_pixel(100, 75).0;
+        assert!(px[0].abs_diff(220) <= 5, "B channel: {:?}", px);
+        assert!(px[1].abs_diff(140) <= 5, "G channel: {:?}", px);
+        assert!(px[2].abs_diff(20) <= 5, "R channel: {:?}", px);
+        assert_eq!(px[3], 255);
+    }
+
+    #[test]
+    fn drop_source_clears_entries_queue_waiting_and_requested() {
+        let (id, src) = source();
+        let view = Some(EntityId::from(9u64));
+        let now = Instant::now();
+        let mut registry = Variants::default();
+        let wanted = device(256, 192);
+        registry.select(id, &src, wanted, view, now);
+        assert!(!registry.entries.is_empty());
+        assert!(!registry.queue.is_empty());
+        assert!(registry.waiting.contains_key(&id));
+        assert!(registry.requested.contains(&id));
+
+        registry.drop_source(id);
+        assert!(registry.entries.is_empty());
+        assert!(registry.by_variant.is_empty());
+        assert!(registry.queue.is_empty());
+        assert!(!registry.waiting.contains_key(&id));
+        assert!(!registry.requested.contains(&id));
+        assert_eq!(registry.bytes, 0);
     }
 }

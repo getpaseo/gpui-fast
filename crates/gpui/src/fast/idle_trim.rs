@@ -76,5 +76,6 @@ fn release(window: &mut Window, cx: &mut App) {
     scene.subpixel_sprites = Vec::new();
     scene.polychrome_sprites = Vec::new();
     crate::fast::arena::release_idle(&mut cx.element_arena.borrow_mut());
+    crate::fast::image_scaling::trim_idle(window, cx);
     window.platform_window.trim_idle_memory();
 }
