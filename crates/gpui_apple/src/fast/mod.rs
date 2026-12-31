@@ -25,6 +25,7 @@ mod frame_rate;
 pub(crate) mod font_fallbacks;
 #[cfg(feature = "font-kit")]
 pub(crate) mod glyph_coverage;
+pub(crate) mod gpu_memory;
 pub(crate) mod instance_buffers;
 #[path = "../../../gpui/src/fast/layer_budget.rs"]
 pub(crate) mod layer_budget;

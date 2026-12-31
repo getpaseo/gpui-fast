@@ -16,11 +16,12 @@ use objc2_metal::{MTLCommandBuffer, MTLTexture};
 
 use crate::metal_renderer::{InstanceBufferWriter, MetalRenderer};
 
-/// Maximum pooled effect texture bytes retained between frames (`32 MiB`).
-pub(crate) const EFFECT_POOL_BUDGET_BYTES: u64 = 32 * 1024 * 1024;
+/// Maximum pooled effect texture bytes retained between frames (`12 MiB`).
+pub(crate) const EFFECT_POOL_BUDGET_BYTES: u64 = 12 * 1024 * 1024;
 
-/// Maximum consecutive frames an unused effect texture may stay pooled.
-pub(crate) const EFFECT_POOL_MAX_IDLE_FRAMES: u64 = 120;
+/// Maximum consecutive frames an unused effect texture may stay pooled
+/// (`0.5 s` at 120 Hz, `1.0 s` at 60 Hz).
+pub(crate) const EFFECT_POOL_MAX_IDLE_FRAMES: u64 = 60;
 
 thread_local! {
     /// Set while a group's texture is being drawn, which starts transparent.
@@ -33,7 +34,7 @@ pub(crate) fn in_group_pass() -> bool {
 }
 
 fn texture_bytes(texture: &ProtocolObject<dyn MTLTexture>) -> u64 {
-    (texture.width() * texture.height() * 4) as u64
+    crate::fast::gpu_memory::texture_bytes(texture)
 }
 
 struct PooledTexture {
@@ -56,8 +57,8 @@ pub(crate) struct EffectTexturePool {
 
 impl EffectTexturePool {
     /// Recycles the previous frame's active group textures into the pool and
-    /// immediately evicts aged (`>= 120` frames unused) and over-budget
-    /// (`> 32 MiB`) entries, oldest first.
+    /// immediately evicts aged (`>= 60` frames unused) and over-budget
+    /// (`> 12 MiB`) entries, oldest first.
     pub(crate) fn recycle(
         &mut self,
         active: &mut HashMap<(u32, u8), Retained<ProtocolObject<dyn MTLTexture>>>,
@@ -123,7 +124,6 @@ impl EffectTexturePool {
         self.entries.is_empty()
     }
 
-    #[cfg(test)]
     pub(crate) fn bytes(&self) -> u64 {
         self.bytes
     }
@@ -144,12 +144,36 @@ pub(crate) fn release_caches(renderer: &mut MetalRenderer) {
     renderer.backdrop_cache = None;
 }
 
-/// Releases idle GPU caches when the window has drawn no frames for a while.
+/// Releases idle GPU caches when the window has drawn no frames for a while
+/// or resigned key, keeping scroll tiles visible on the last frame so an
+/// inactive window on screen stays cheap to show.
 pub(crate) fn trim_idle(renderer: &mut MetalRenderer) {
+    let before =
+        crate::fast::gpu_memory::is_enabled().then(|| crate::fast::gpu_memory::stats(renderer));
     release_caches(renderer);
     renderer.release_path_textures();
     renderer.fast_layers.trim_idle();
     crate::fast::instance_buffers::trim_idle(&mut renderer.instance_buffer_pool.lock());
+    if let Some(before) = before {
+        let after = crate::fast::gpu_memory::stats(renderer);
+        crate::fast::gpu_memory::log_trim("trim_idle", before, after);
+    }
+}
+
+/// Releases all GPU caches including every scroll layer tile when the window
+/// is hidden, miniaturized, or occluded. The next visible frame re-rasterizes
+/// visible tiles into its command buffer before compositing.
+pub(crate) fn trim_background(renderer: &mut MetalRenderer) {
+    let before =
+        crate::fast::gpu_memory::is_enabled().then(|| crate::fast::gpu_memory::stats(renderer));
+    release_caches(renderer);
+    renderer.release_path_textures();
+    renderer.fast_layers.clear();
+    crate::fast::instance_buffers::trim_idle(&mut renderer.instance_buffer_pool.lock());
+    if let Some(before) = before {
+        let after = crate::fast::gpu_memory::stats(renderer);
+        crate::fast::gpu_memory::log_trim("trim_background", before, after);
+    }
 }
 
 /// Encodes every effect group and blur pass of `scene` into its texture on the
@@ -318,12 +342,12 @@ mod tests {
     }
 
     #[test]
-    fn effect_texture_pool_enforces_32_mib_byte_cap() {
+    fn effect_texture_pool_enforces_12_mib_byte_cap() {
         let mut renderer = MetalRenderer::new_headless(Default::default()).unwrap();
-        let viewport = size(DevicePixels(1620), DevicePixels(1620));
-        // Five distinct ~10.2 MiB textures (~51 MiB total) recycled one per frame.
-        for delta in 0..5 {
-            let scene = group_scene(1600. + (delta * 4) as f32, 1600.);
+        let viewport = size(DevicePixels(1320), DevicePixels(1040));
+        // Four distinct ~5.0 MiB textures (~20 MiB total) recycled one per frame.
+        for delta in 0..4 {
+            let scene = group_scene(1280. + (delta * 4) as f32, 1024.);
             renderer.render_scene_to_image(&scene, viewport).unwrap();
         }
         // Recycle the last frame's group texture into the pool.
@@ -332,8 +356,8 @@ mod tests {
             .unwrap();
         let pooled_bytes = renderer.effect_texture_pool.bytes();
         assert!(
-            pooled_bytes <= 32 * 1024 * 1024,
-            "pooled effect textures used {pooled_bytes} bytes (> 32 MiB)"
+            pooled_bytes <= 12 * 1024 * 1024,
+            "pooled effect textures used {pooled_bytes} bytes (> 12 MiB)"
         );
         assert!(
             pooled_bytes > 0,
@@ -342,24 +366,24 @@ mod tests {
     }
 
     #[test]
-    fn effect_texture_pool_evicts_unused_textures_after_120_frames() {
+    fn effect_texture_pool_evicts_unused_textures_after_60_frames() {
         let mut renderer = MetalRenderer::new_headless(Default::default()).unwrap();
         let viewport = size(DevicePixels(256), DevicePixels(256));
         renderer
             .render_scene_to_image(&group_scene(256., 256.), viewport)
             .unwrap();
         let plain = plain_scene();
-        for _ in 0..119 {
+        for _ in 0..59 {
             renderer.render_scene_to_image(&plain, viewport).unwrap();
         }
         assert!(
             !renderer.effect_texture_pool.is_empty(),
-            "pooled texture should survive fewer than 120 unused frames"
+            "pooled texture should survive fewer than 60 unused frames"
         );
         renderer.render_scene_to_image(&plain, viewport).unwrap();
         assert!(
             renderer.effect_texture_pool.is_empty(),
-            "pooled texture should be evicted after 120 unused frames"
+            "pooled texture should be evicted after 60 unused frames"
         );
     }
 

@@ -25,10 +25,27 @@ const BUCKET: i32 = 256;
 /// Drawn frames without paths after which the textures are released.
 const IDLE_FRAMES: u32 = 120;
 
+/// Consecutive frames during which the union of needed path bounds stays at
+/// most half the held texture's area before the texture shrinks to fit.
+const SHRINK_FRAMES: u32 = 60;
+
 #[derive(Default)]
 pub(crate) struct PathTextures {
     pub(crate) region: Bounds<DevicePixels>,
     idle_frames: u32,
+    shrink_frames: u32,
+    recent_union: Option<Bounds<DevicePixels>>,
+}
+
+impl PathTextures {
+    fn reset_shrink(&mut self) {
+        self.shrink_frames = 0;
+        self.recent_union = None;
+    }
+}
+
+fn area(size: Size<DevicePixels>) -> u64 {
+    (size.width.0.max(0) as u64) * (size.height.0.max(0) as u64)
 }
 
 fn contains(outer: Bounds<DevicePixels>, inner: Bounds<DevicePixels>) -> bool {
@@ -112,13 +129,45 @@ impl MetalRenderer {
         };
         self.fast_path_textures.idle_frames = 0;
         let held = self.path_region();
-        if held.is_some_and(|held| contains(held, needed)) {
+        if let Some(held) = held
+            && contains(held, needed)
+        {
+            if !crate::fast::effects::in_group_pass() {
+                self.maybe_shrink_path_textures(held, needed, viewport)?;
+            }
             return Ok(());
         }
         let wanted = held.map_or(needed, |held| union(held, needed));
         let region = bucketed(wanted, viewport);
         self.update_path_intermediate_textures(region.size)?;
         self.fast_path_textures.region = region;
+        self.fast_path_textures.reset_shrink();
+        Ok(())
+    }
+
+    fn maybe_shrink_path_textures(
+        &mut self,
+        held: Bounds<DevicePixels>,
+        needed: Bounds<DevicePixels>,
+        viewport: Size<DevicePixels>,
+    ) -> Result<()> {
+        let state = &mut self.fast_path_textures;
+        let recent = state
+            .recent_union
+            .map_or(needed, |recent| union(recent, needed));
+        let target = bucketed(recent, viewport);
+        if area(target.size).saturating_mul(2) > area(held.size) {
+            state.reset_shrink();
+            return Ok(());
+        }
+        state.recent_union = Some(recent);
+        state.shrink_frames += 1;
+        if state.shrink_frames < SHRINK_FRAMES {
+            return Ok(());
+        }
+        self.update_path_intermediate_textures(target.size)?;
+        self.fast_path_textures.region = target;
+        self.fast_path_textures.reset_shrink();
         Ok(())
     }
 
@@ -126,6 +175,7 @@ impl MetalRenderer {
         self.path_intermediate_texture = None;
         self.path_intermediate_msaa_texture = None;
         self.fast_path_textures.idle_frames = 0;
+        self.fast_path_textures.reset_shrink();
     }
 
     /// The pixels the held textures cover. Textures that upstream's
@@ -202,7 +252,7 @@ pub(crate) fn bind_region(
 
 #[cfg(test)]
 mod tests {
-    use super::{IDLE_FRAMES, MetalRenderer};
+    use super::{IDLE_FRAMES, MetalRenderer, SHRINK_FRAMES};
     use gpui::{Bounds, DevicePixels, ScaledPixels, Scene, Size, point, size};
     use gpui::{ClipMask, Corners, Hsla, Pixels, Quad, px, rgba};
     use objc2_metal::MTLTexture;
@@ -375,5 +425,63 @@ mod tests {
         renderer.render_offscreen(&without, viewport()).unwrap();
         assert!(renderer.path_intermediate_texture.is_none());
         assert!(renderer.path_intermediate_msaa_texture.is_none());
+    }
+
+    #[test]
+    fn textures_shrink_after_quiet_window_without_thrashing() {
+        let mut renderer = renderer();
+        let mut icon = Scene::default();
+        path_at(&mut icon, 700., 520., 24., false, false);
+        icon.finish();
+        let mut corner = Scene::default();
+        path_at(&mut corner, 20., 20., 24., false, false);
+        corner.finish();
+
+        // Grow to cover both far-apart icons (>= 768x768).
+        renderer.render_offscreen(&icon, viewport()).unwrap();
+        renderer.render_offscreen(&corner, viewport()).unwrap();
+        let grown = renderer.path_intermediate_texture.clone().unwrap();
+        assert!(grown.width() >= 768 && grown.height() >= 768);
+
+        // Alternating far-apart small paths must not thrash or shrink.
+        for cycle in 0..3 {
+            let scene = if cycle % 2 == 0 { &icon } else { &corner };
+            for _ in 0..40 {
+                renderer.render_offscreen(scene, viewport()).unwrap();
+            }
+            assert!(
+                std::ptr::eq(
+                    &*grown,
+                    renderer.path_intermediate_texture.as_deref().unwrap()
+                ),
+                "alternating far-apart paths must not shrink or reallocate"
+            );
+        }
+
+        // Reset the quiet window with a far-apart corner frame, then verify
+        // sustained small icon frames shrink cleanly only once SHRINK_FRAMES elapses.
+        renderer.render_offscreen(&corner, viewport()).unwrap();
+        for _ in 0..SHRINK_FRAMES - 1 {
+            renderer.render_offscreen(&icon, viewport()).unwrap();
+        }
+        assert!(
+            std::ptr::eq(
+                &*grown,
+                renderer.path_intermediate_texture.as_deref().unwrap()
+            ),
+            "texture must not shrink before the quiet window elapses"
+        );
+        renderer.render_offscreen(&icon, viewport()).unwrap();
+        let shrunk = renderer.path_intermediate_texture.clone().unwrap();
+        assert_eq!((shrunk.width(), shrunk.height()), (256, 256));
+        assert_eq!(renderer.path_region().unwrap().origin.x.0, 512);
+        assert_eq!(renderer.path_region().unwrap().origin.y.0, 512);
+
+        // Subsequent matching icon frames reuse the shrunk texture without reallocating.
+        renderer.render_offscreen(&icon, viewport()).unwrap();
+        assert!(std::ptr::eq(
+            &*shrunk,
+            renderer.path_intermediate_texture.as_deref().unwrap()
+        ));
     }
 }

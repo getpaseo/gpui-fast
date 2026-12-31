@@ -1185,6 +1185,46 @@ fn tile_cache_trim_idle_releases_offscreen_tiles_and_keeps_visible() {
     assert!(harness.cache().is_empty());
 }
 
+#[test]
+fn tile_cache_default_budget_is_32_mib() {
+    let cache = TileCache::default();
+    assert_eq!(cache.budget_bytes(), 32 * 1024 * 1024);
+}
+
+#[test]
+fn tile_cache_trim_background_releases_all_tiles_and_rerenders_cleanly() {
+    let Some(mut harness) = Harness::new() else {
+        return;
+    };
+    let window = Window {
+        size: device_size(512, 1024),
+        viewport: sp(0., 0., 512., 1024.),
+    };
+    let key = LayerKey(78);
+    let tiles = [coord(0, 0), coord(0, 1)];
+    let scene = composited(
+        &window,
+        layer_frame(key, 1, Scene::default(), &tiles),
+        &tiles,
+        (0., 0.),
+        false,
+    );
+    let before = harness.render(&scene, window.size);
+    assert!(harness.cache().holds(key, coord(0, 0)));
+    assert!(harness.cache().holds(key, coord(0, 1)));
+
+    harness.renderer.trim_background();
+    assert!(
+        harness.cache().is_empty(),
+        "background trim must release every tile including those visible on the last frame"
+    );
+
+    let after = harness.render(&scene, window.size);
+    assert_eq!(after, before, "restored frame must match pre-trim pixels");
+    assert!(harness.cache().holds(key, coord(0, 0)));
+    assert!(harness.cache().holds(key, coord(0, 1)));
+}
+
 /// `cargo test -p gpui_apple tile_memory_after_a_long_scroll --release -- --ignored --nocapture`
 #[test]
 #[ignore = "a measurement, not a check"]

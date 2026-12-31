@@ -24,15 +24,16 @@ use objc2_metal::{
     MTLTextureUsage,
 };
 
-/// How much tile texture memory a window keeps, by default (spec §5.6).
-pub(crate) const DEFAULT_BUDGET_BYTES: u64 = 64 * 1024 * 1024;
+/// How much tile texture memory a window keeps, by default (matches
+/// `layer_budget::CEILING`).
+pub(crate) const DEFAULT_BUDGET_BYTES: u64 = crate::fast::layer_budget::CEILING;
 
 /// Frames a layer that no frame composites keeps its tiles for; the core
 /// drops such a layer after as many.
 const LAYER_KEEP_FRAMES: u64 = 120;
 
 /// Textures of released tiles kept for new tiles to reuse.
-const POOL_LIMIT: usize = 8;
+const POOL_LIMIT: usize = 4;
 
 /// A window's scroll layer tiles.
 pub(crate) struct TileCache {
@@ -107,19 +108,37 @@ impl TileCache {
             .map(|texture| &*texture.texture)
     }
 
-    /// The texture memory the cache keeps, tiles and pool.
-    #[cfg(test)]
-    pub(crate) fn held_bytes(&self) -> u64 {
-        self.tiles
+    /// Logical bytes kept by active tiles and by spare pooled textures.
+    pub(crate) fn memory_bytes(&self) -> (u64, u64) {
+        let tiles = self
+            .tiles
             .values()
             .filter(|tile| tile.texture.is_some())
             .map(|tile| tile_bytes(tile.tile_size))
-            .sum::<u64>()
-            + self
-                .pool
-                .iter()
-                .map(|texture| tile_bytes(texture.size))
-                .sum::<u64>()
+            .sum::<u64>();
+        let pool = self
+            .pool
+            .iter()
+            .map(|texture| tile_bytes(texture.size))
+            .sum::<u64>();
+        (tiles, pool)
+    }
+
+    /// Number of frames processed by this cache.
+    pub(crate) fn frame_count(&self) -> u64 {
+        self.frame
+    }
+
+    /// The texture memory the cache keeps, tiles and pool.
+    #[cfg(test)]
+    pub(crate) fn held_bytes(&self) -> u64 {
+        let (tiles, pool) = self.memory_bytes();
+        tiles + pool
+    }
+
+    #[cfg(test)]
+    pub(crate) fn budget_bytes(&self) -> u64 {
+        self.budget_bytes
     }
 
     #[cfg(test)]
