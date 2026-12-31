@@ -609,6 +609,10 @@ impl MetalRenderer {
         crate::fast::effects::trim_idle(self);
     }
 
+    pub fn trim_background(&mut self) {
+        crate::fast::effects::trim_background(self);
+    }
+
     pub(crate) fn update_path_intermediate_textures(
         &mut self,
         size: Size<DevicePixels>,
@@ -927,6 +931,7 @@ impl MetalRenderer {
             command_buffer.addCompletedHandler(RcBlock::as_ptr(&block));
         }
 
+        crate::fast::gpu_memory::log_frame(self);
         Ok(command_buffer)
     }
 

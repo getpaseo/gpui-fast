@@ -455,6 +455,7 @@ pub(crate) fn clear_pointer_capture(state: &Rc<Mutex<MacWindowState>>) {
 pub(crate) fn window_activation_changed(state: &Rc<Mutex<MacWindowState>>, active: bool) {
     if !active {
         clear_pointer_capture(state);
+        trim_idle_memory(&mut state.lock());
     }
 }
 
@@ -956,6 +957,15 @@ pub(crate) fn trim_idle_memory(state: &mut MacWindowState) {
     state.renderer.trim_idle();
     for surface in state.fast_composition.gpui_surfaces.values_mut() {
         surface.renderer.trim_idle();
+    }
+}
+
+/// Releases all GPU caches, including scroll layer tiles, on the window's
+/// renderer and every GPUI surface when the window is hidden or miniaturized.
+pub(crate) fn trim_background_memory(state: &mut MacWindowState) {
+    state.renderer.trim_background();
+    for surface in state.fast_composition.gpui_surfaces.values_mut() {
+        surface.renderer.trim_background();
     }
 }
 

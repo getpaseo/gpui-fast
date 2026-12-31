@@ -23,6 +23,11 @@ pub(crate) fn trim_idle(pool: &mut InstanceBufferPool) {
     pool.buffers.clear();
 }
 
+/// Logical bytes retained by idle pooled instance buffers.
+pub(crate) fn pooled_bytes(pool: &InstanceBufferPool) -> u64 {
+    pool.buffers.iter().map(|buffer| buffer.size as u64).sum()
+}
+
 /// Records the bytes a drawn frame wrote and, when the buffers have been
 /// mostly idle for long enough, makes the pool hand out smaller ones. Buffers
 /// still in flight are dropped as they return. The passes drawing an effect
