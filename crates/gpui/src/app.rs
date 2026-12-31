@@ -3228,6 +3228,7 @@ impl App {
     /// If the current window is being updated, it will be removed from `App.windows`, you can use `current_window` to specify the current window.
     /// This is a no-op if the image is not in the sprite atlas.
     pub fn drop_image(&mut self, image: Arc<RenderImage>, current_window: Option<&mut Window>) {
+        let _fast_drop = crate::fast::image_scaling::DropSourceGuard::new(&image);
         // remove the texture from all other windows
         for window in self.windows.values_mut().flatten() {
             _ = window.drop_image(image.clone());

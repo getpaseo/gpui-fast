@@ -374,3 +374,164 @@ fn a_variant_in_a_composited_layer_is_not_released_while_it_is_on_screen(cx: &mu
     std::fs::remove_file(photo_path).ok();
     std::fs::remove_file(other_path).ok();
 }
+
+fn encoded_png_rgb(width: u32, height: u32) -> Vec<u8> {
+    let image = image::RgbImage::from_fn(width, height, |x, y| {
+        image::Rgb([((x / 8) % 256) as u8, ((y / 8) % 256) as u8, 96])
+    });
+    let mut bytes = Vec::new();
+    image::DynamicImage::ImageRgb8(image)
+        .write_to(
+            &mut std::io::Cursor::new(&mut bytes),
+            image::ImageFormat::Png,
+        )
+        .unwrap();
+    bytes
+}
+
+struct ResizablePhoto {
+    source: ImageSource,
+    width: f32,
+    height: f32,
+    visible: bool,
+}
+
+impl Render for ResizablePhoto {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        if !self.visible {
+            return div().size_full();
+        }
+        div().size_full().child(
+            img(self.source.clone())
+                .w(px(self.width))
+                .h(px(self.height)),
+        )
+    }
+}
+
+#[gpui::test]
+fn oversized_3072x1920_image_from_bytes_uses_display_variant_and_upgrades_on_zoom(
+    cx: &mut TestAppContext,
+) {
+    let encoded = encoded_png_rgb(3072, 1920);
+    assert!(
+        encoded.len() < 1024 * 1024,
+        "compressed 3072x1920 PNG fixture should stay small, got {} B",
+        encoded.len()
+    );
+    let image = std::sync::Arc::new(crate::Image::from_bytes(
+        crate::ImageFormat::Png,
+        encoded.clone(),
+    ));
+    let source = ImageSource::Image(image.clone());
+    let (view, window) = cx.add_window_view({
+        let source = source.clone();
+        move |_, _| ResizablePhoto {
+            source,
+            width: 434.,
+            height: 220.,
+            visible: true,
+        }
+    });
+    let scale = window.update(|window, _| window.scale_factor());
+    settle(window);
+
+    let loaded = window
+        .update(|window, cx| source.get_data(None, window, cx))
+        .expect("image should be loaded")
+        .expect("image decode should succeed");
+    assert_eq!(loaded.size(0), size(DevicePixels(3072), DevicePixels(1920)));
+    assert!(
+        loaded.memory_bytes() < 2 * 1024 * 1024,
+        "3072x1920 Image::from_bytes retained {} B (expected < 2 MiB, not 22.5 MiB RGBA8)",
+        loaded.memory_bytes()
+    );
+    assert_eq!(loaded.memory_bytes(), encoded.len());
+
+    let small_tile = painted_tile(window).expect("variant should be painted at 434x220");
+    // 3072x1920 fitted into 434x220 with ObjectFit::Contain is 352x220 logical px.
+    let expected_small_w = (352.0 * scale).ceil() as i32;
+    assert!(
+        small_tile.size.width.0 >= expected_small_w
+            && small_tile.size.width.0 < expected_small_w + 128,
+        "small tile was {:?}, expected near {expected_small_w} wide (not 3072)",
+        small_tile.size
+    );
+
+    // Zooming larger must cleanly upgrade sharpness to a larger variant.
+    window.update(|_, cx| {
+        view.update(cx, |view, cx| {
+            view.width = 1200.;
+            view.height = 750.;
+            cx.notify();
+        });
+    });
+    settle(window);
+
+    let zoomed_tile = painted_tile(window).expect("zoomed variant should be painted");
+    let expected_zoom_w = (1200.0 * scale).ceil() as i32;
+    assert!(
+        zoomed_tile.size.width.0 >= expected_zoom_w,
+        "zoomed tile {:?} did not upgrade to >= {expected_zoom_w} wide",
+        zoomed_tile.size
+    );
+    assert!(zoomed_tile.size.width.0 > small_tile.size.width.0);
+}
+
+#[gpui::test]
+fn screenshot_1200x800_is_lazily_scaled_instead_of_eagerly_retained(cx: &mut TestAppContext) {
+    let encoded = encoded_png_rgb(1200, 800);
+    let resource = Resource::Embedded("screenshot-1200x800".into());
+    let lazy = crate::fast::image_scaling::lazy_image(&encoded, None, &resource)
+        .expect("1200x800 (960,000 px / 3.66 MiB RGBA8) screenshot must use lazy scaling");
+    assert_eq!(lazy.size(0), size(DevicePixels(1200), DevicePixels(800)));
+    assert_eq!(lazy.memory_bytes(), encoded.len());
+    cx.update(|cx| cx.drop_image(lazy.clone(), None));
+    assert!(
+        crate::fast::image_scaling::variant_ids(&lazy).is_empty(),
+        "dropping a lazy RenderImage via App::drop_image must clear its variants from the registry"
+    );
+}
+
+#[gpui::test]
+fn idle_trim_and_hide_evict_offscreen_variants_without_another_image_painting(
+    cx: &mut TestAppContext,
+) {
+    let path = big_image_on_disk("idle-evict");
+    let source = ImageSource::from(path.clone());
+    let (view, window) = cx.add_window_view({
+        let source = source.clone();
+        move |_, _| ResizablePhoto {
+            source,
+            width: 200.,
+            height: 150.,
+            visible: true,
+        }
+    });
+    settle(window);
+    let shown = crate::fast::image_scaling::on_screen_ids();
+    assert!(!shown.is_empty(), "variant must be on screen initially");
+    assert!(!variants_in_atlas(window).is_empty());
+
+    // Switch to a text-only view (no image paints anymore).
+    window.update(|_, cx| {
+        view.update(cx, |view, cx| {
+            view.visible = false;
+            cx.notify();
+        });
+    });
+    draw(window);
+
+    // Simulating window hidden must evict offscreen variants even though no new image painted.
+    window.simulate_visibility_change(crate::WindowVisibility::Hidden);
+    window.run_until_parked();
+
+    let remaining = variants_in_atlas(window);
+    for variant in &shown {
+        assert!(
+            !remaining.contains(variant),
+            "offscreen variant {variant:?} remained in atlas after window hide"
+        );
+    }
+    std::fs::remove_file(path).ok();
+}
