@@ -1,8 +1,7 @@
 use anyhow::{Context as _, Result, ensure};
-use etagere::BucketedAtlasAllocator;
 use gpui::{
     AtlasBackend, AtlasKey, AtlasState, AtlasTextureId, AtlasTextureKind, AtlasTextureList,
-    AtlasTile, Bounds, DevicePixels, PlatformAtlas, Point, Size,
+    AtlasTile, DevicePixels, PlatformAtlas, Point, Size,
 };
 use objc2::{rc::Retained, runtime::ProtocolObject};
 use objc2_metal::{
@@ -12,7 +11,7 @@ use objc2_metal::{
 use parking_lot::Mutex;
 use std::{borrow::Cow, ptr::NonNull};
 
-pub struct MetalAtlas(Mutex<AtlasState<MetalAtlasTextures>>);
+pub struct MetalAtlas(pub(crate) Mutex<AtlasState<MetalAtlasTextures>>);
 
 impl MetalAtlas {
     pub(crate) fn new(
@@ -24,6 +23,7 @@ impl MetalAtlas {
             supports_shared_storage,
             monochrome_textures: AtlasTextureList::default(),
             polychrome_textures: AtlasTextureList::default(),
+            fast_dedicated_ids: crate::fast::atlas_pool::DedicatedIds::default(),
         })))
     }
 
@@ -39,11 +39,12 @@ impl MetalAtlas {
     }
 }
 
-struct MetalAtlasTextures {
+pub(crate) struct MetalAtlasTextures {
     device: Retained<ProtocolObject<dyn MTLDevice>>,
     supports_shared_storage: bool,
-    monochrome_textures: AtlasTextureList<MetalAtlasTexture>,
-    polychrome_textures: AtlasTextureList<MetalAtlasTexture>,
+    pub(crate) monochrome_textures: AtlasTextureList<MetalAtlasTexture>,
+    pub(crate) polychrome_textures: AtlasTextureList<MetalAtlasTexture>,
+    fast_dedicated_ids: crate::fast::atlas_pool::DedicatedIds,
 }
 
 impl PlatformAtlas for MetalAtlas {
@@ -85,23 +86,7 @@ impl AtlasBackend for MetalAtlasTextures {
             AtlasTextureKind::Subpixel => unreachable!(),
         };
 
-        let Some(texture_slot) = textures
-            .textures
-            .iter_mut()
-            .find(|texture| texture.as_ref().is_some_and(|v| v.id == id))
-        else {
-            return;
-        };
-
-        if let Some(mut texture) = texture_slot.take() {
-            texture.allocator.deallocate(tile.tile_id.into());
-            texture.decrement_ref_count();
-            if texture.is_unreferenced() {
-                textures.free_list.push(id.index as usize);
-            } else {
-                *texture_slot = Some(texture);
-            }
-        }
+        crate::fast::atlas_pool::remove_from_list(textures, tile);
     }
 }
 
@@ -118,11 +103,7 @@ impl MetalAtlasTextures {
                 AtlasTextureKind::Subpixel => unreachable!(),
             };
 
-            if let Some(tile) = textures
-                .iter_mut()
-                .rev()
-                .find_map(|texture| texture.allocate(size))
-            {
+            if let Some(tile) = crate::fast::metal_atlas::allocate_existing(textures, size) {
                 return Ok(tile);
             }
         }
@@ -136,18 +117,10 @@ impl MetalAtlasTextures {
         min_size: Size<DevicePixels>,
         kind: AtlasTextureKind,
     ) -> Result<&mut MetalAtlasTexture> {
-        const DEFAULT_ATLAS_SIZE: Size<DevicePixels> = Size {
-            width: DevicePixels(1024),
-            height: DevicePixels(1024),
-        };
-        // Max texture size on all modern Apple GPUs. Anything bigger than that crashes in validateWithDevice.
-        const MAX_ATLAS_SIZE: Size<DevicePixels> = Size {
-            width: DevicePixels(16384),
-            height: DevicePixels(16384),
-        };
-        let size = min_size.min(&MAX_ATLAS_SIZE).max(&DEFAULT_ATLAS_SIZE);
+        let (size, fast_layout) =
+            crate::fast::metal_atlas::plan_texture(min_size, &mut self.fast_dedicated_ids)?;
         let texture_descriptor = MTLTextureDescriptor::new();
-        // SAFETY: Both dimensions are clamped to the existing 1024..=16384 atlas size limits.
+        // SAFETY: `fast::atlas_pool::plan_texture` validates both dimensions are within 1..=16384.
         unsafe {
             texture_descriptor.setWidth(size.width.0 as usize);
             texture_descriptor.setHeight(size.height.0 as usize);
@@ -196,7 +169,7 @@ impl MetalAtlasTextures {
                 index: index as u32,
                 kind,
             },
-            allocator: etagere::BucketedAtlasAllocator::new(size_to_etagere(size)),
+            fast_layout,
             metal_texture,
             live_atlas_keys: 0,
         };
@@ -214,25 +187,16 @@ impl MetalAtlasTextures {
     }
 }
 
-struct MetalAtlasTexture {
-    id: AtlasTextureId,
-    allocator: BucketedAtlasAllocator,
+pub(crate) struct MetalAtlasTexture {
+    pub(crate) id: AtlasTextureId,
+    pub(crate) fast_layout: crate::fast::atlas_pool::TextureLayout,
     metal_texture: Retained<ProtocolObject<dyn MTLTexture>>,
-    live_atlas_keys: u32,
+    pub(crate) live_atlas_keys: u32,
 }
 
 impl MetalAtlasTexture {
     fn allocate(&mut self, size: Size<DevicePixels>) -> Option<AtlasTile> {
-        let allocation = self.allocator.allocate(size_to_etagere(size))?;
-        let tile = AtlasTile {
-            texture_id: self.id,
-            tile_id: allocation.id.into(),
-            bounds: Bounds {
-                origin: point_from_etagere(allocation.rectangle.min),
-                size,
-            },
-            padding: 0,
-        };
+        let tile = crate::fast::atlas_pool::allocate_tile(&mut self.fast_layout, self.id, size)?;
         self.live_atlas_keys += 1;
         Some(tile)
     }
@@ -278,14 +242,6 @@ impl MetalAtlasTexture {
         }
         Ok(())
     }
-
-    fn decrement_ref_count(&mut self) {
-        self.live_atlas_keys -= 1;
-    }
-
-    fn is_unreferenced(&mut self) -> bool {
-        self.live_atlas_keys == 0
-    }
 }
 
 struct AtlasUpload<'a> {
@@ -323,17 +279,6 @@ impl<'a> AtlasUpload<'a> {
             bytes,
             bytes_per_row,
         })
-    }
-}
-
-fn size_to_etagere(size: Size<DevicePixels>) -> etagere::Size {
-    etagere::Size::new(size.width.into(), size.height.into())
-}
-
-fn point_from_etagere(value: etagere::Point) -> Point<DevicePixels> {
-    Point {
-        x: DevicePixels::from(value.x),
-        y: DevicePixels::from(value.y),
     }
 }
 
