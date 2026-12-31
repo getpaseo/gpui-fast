@@ -8,7 +8,7 @@
 use std::{rc::Rc, sync::atomic::Ordering};
 
 use gpui::{PlatformInput, ScrollEvent};
-use gpui_apple::display_link::DisplayLinkFrames;
+use gpui_apple::display_link::MetalFrames;
 use objc2::{msg_send, runtime::AnyObject};
 use objc2_app_kit::{NSEvent, NSEventType};
 use objc2_foundation::NSProcessInfo;
@@ -26,12 +26,12 @@ const SILENT: f64 = 0.1;
 /// A window's scroll resampling.
 pub(crate) struct ScrollInput {
     resampler: ScrollResampler,
-    frames: Option<Rc<DisplayLinkFrames>>,
+    frames: Option<Rc<MetalFrames>>,
 }
 
 impl ScrollInput {
-    /// `frames` is the window's view display link, if it has one.
-    pub(crate) fn new(frames: Option<Rc<DisplayLinkFrames>>) -> Self {
+    /// `frames` is the window's `CAMetalDisplayLink` frame state, if it has one.
+    pub(crate) fn new(frames: Option<Rc<MetalFrames>>) -> Self {
         Self {
             resampler: ScrollResampler::default(),
             frames,
@@ -45,8 +45,15 @@ pub(crate) fn now() -> f64 {
 }
 
 /// Whether the link has stopped ticking.
-pub(crate) fn is_silent(frames: &DisplayLinkFrames) -> bool {
+pub(crate) fn is_silent(frames: &MetalFrames) -> bool {
     now() - frames.fast_tick().0 > SILENT
+}
+
+/// Whether the link has produced neither a tick nor a resume from pause within
+/// `SILENT` seconds. Used by `driver_frames` so waking an idle link gives it
+/// time to deliver its first tick before falling back to `nextDrawable()`.
+pub(crate) fn is_silent_since_resume(frames: &MetalFrames) -> bool {
+    frames.fast_is_silent_since_resume(now(), SILENT)
 }
 
 /// Takes a view event before the window handles it. Returns whether it was a
@@ -124,7 +131,7 @@ pub(crate) fn frame(state: &Rc<Mutex<MacWindowState>>) {
     dispatch(state, events);
 }
 
-fn frame_time(frames: &DisplayLinkFrames) -> FrameTime {
+fn frame_time(frames: &MetalFrames) -> FrameTime {
     let (timestamp, target) = frames.fast_tick();
     if is_silent(frames) {
         let interval = 1. / 60.;

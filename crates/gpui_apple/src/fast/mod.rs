@@ -18,7 +18,7 @@ pub(crate) mod composition;
 mod display_link_timing;
 pub(crate) mod dynamic_textures;
 pub(crate) mod effects;
-mod frame_rate;
+pub(crate) mod frame_rate;
 #[cfg(feature = "font-kit")]
 pub(crate) mod font_fallbacks;
 #[cfg(feature = "font-kit")]

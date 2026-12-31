@@ -1,7 +1,7 @@
 //! Frame pacing for macOS windows.
 //!
-//! On macOS 14 and later a window is paced by its view's `CADisplayLink`
-//! ([`gpui_apple::display_link::DisplayLink`]). Earlier systems use the shared
+//! On macOS 14 and later a window is paced by `CAMetalDisplayLink`
+//! ([`gpui_apple::display_link::MetalFrames`]). Earlier systems use the shared
 //! `CVDisplayLink` registry described below ([`WindowFrameSource`]).
 //!
 //! CVDisplayLink has no safe teardown: `CVDisplayLinkStop` merely flags the

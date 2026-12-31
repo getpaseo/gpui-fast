@@ -25,7 +25,7 @@ use core_foundation_sys::number::{CFBooleanGetValue, CFBooleanRef};
 use core_graphics::display::CGDirectDisplayID;
 use ctor::ctor;
 use futures::channel::oneshot;
-use gpui_apple::display_link::DisplayLinkFrames;
+use gpui_apple::display_link::{CAMetalDisplayLinkUpdate, MetalFrames};
 use gpui_util::ResultExt;
 use objc2::{
     AnyThread, MainThreadMarker, Message, class, msg_send,
@@ -644,8 +644,8 @@ unsafe fn apply_simple_fullscreen_plan(
 /// What paces a window's frames. The choice depends only on the OS version,
 /// so it is made once per window.
 enum FrameSource {
-    /// macOS 14+: the view's `CADisplayLink`.
-    View(Rc<DisplayLinkFrames>),
+    /// macOS 14+: a `CAMetalDisplayLink` that hands out each frame's drawable.
+    Metal(Rc<MetalFrames>),
     /// Earlier systems: the shared `CVDisplayLink` registry, joined on first start.
     DisplayLink(Option<WindowFrameSource>),
 }
@@ -705,7 +705,7 @@ pub(crate) struct MacWindowState {
     select_previous_tab_callback: Option<Box<dyn FnMut()>>,
     toggle_tab_bar_callback: Option<Box<dyn FnMut()>>,
     activated_least_once: bool,
-    closed: Arc<AtomicBool>,
+    pub(crate) closed: Arc<AtomicBool>,
     accesskit_adapter: Option<accesskit_macos::SubclassingAdapter>,
     // The parent window if this window is a sheet (Dialog kind)
     sheet_parent: Option<*mut AnyObject>,
@@ -839,9 +839,13 @@ impl MacWindowState {
             return;
         }
         match &mut self.frame_source {
-            FrameSource::View(frames) => {
+            FrameSource::Metal(frames) => {
+                let Some(layer) = self.renderer.layer().map(|layer| layer.retain()) else {
+                    return;
+                };
                 crate::fast::frame_rate::follow_screen(frames, self.native_window);
-                frames.resume();
+                let attached = frames.attach(&layer);
+                self.renderer.set_display_link_attached(attached);
             }
             FrameSource::DisplayLink(frame_source) => {
                 if let Some(existing) = frame_source.as_mut() {
@@ -863,7 +867,10 @@ impl MacWindowState {
 
     fn stop_display_link(&mut self) {
         match &mut self.frame_source {
-            FrameSource::View(link) => link.stop(),
+            FrameSource::Metal(frames) => {
+                frames.detach();
+                self.renderer.set_display_link_attached(false);
+            }
             FrameSource::DisplayLink(Some(frame_source)) => frame_source.stop(),
             FrameSource::DisplayLink(None) => {}
         }
@@ -962,9 +969,9 @@ impl MacWindowState {
 pub(crate) struct MacWindow(
     Rc<Mutex<MacWindowState>>,
     MainThreadMarker,
-    /// The view link's frame waker, kept outside the lock so waking never
+    /// The Metal link's frame waker, kept outside the lock so waking never
     /// waits on it. `None` when a `CVDisplayLink` paces frames.
-    Option<Rc<DisplayLinkFrames>>,
+    Option<Rc<MetalFrames>>,
 );
 
 impl MacWindow {
@@ -1098,32 +1105,16 @@ impl MacWindow {
             let native_view_ptr = NonNull::new_unchecked(native_view);
             let mut view_link = None;
             let state = Rc::new_cyclic(|weak_state| {
-                let frames = is_macos_version_at_least(NSOperatingSystemVersion {
-                    majorVersion: 14,
-                    minorVersion: 0,
-                    patchVersion: 0,
-                })
-                .then(|| {
+                let frames = MetalFrames::is_available().then(|| {
                     let weak_state = weak_state.clone();
-                    let native_view = native_view_ptr.cast::<NSView>();
-                    Rc::new(DisplayLinkFrames::new(
-                        marker,
-                        |target, selector| {
-                            // `native_view` is a live `GPUIView` (`NSView` subclass), and
-                            // `DisplayLink` supplies a target implementing `selector`.
-                            native_view
-                                .as_ref()
-                                .displayLinkWithTarget_selector(target, selector)
-                        },
-                        move || {
-                            if let Some(window_state) = weak_state.upgrade() {
-                                display_link_frame(&window_state);
-                            }
-                        },
-                    ))
+                    Rc::new(MetalFrames::new(marker, move |update| {
+                        if let Some(window_state) = weak_state.upgrade() {
+                            metal_frame(&window_state, update);
+                        }
+                    }))
                 });
                 let frame_source = match &frames {
-                    Some(frames) => FrameSource::View(frames.clone()),
+                    Some(frames) => FrameSource::Metal(frames.clone()),
                     None => FrameSource::DisplayLink(None),
                 };
                 let fast_scroll = crate::fast::scroll_input::ScrollInput::new(frames.clone());
@@ -1437,7 +1428,10 @@ impl Drop for MacWindow {
         let window = this.native_window;
         let sheet_parent = this.sheet_parent.take();
         match &mut this.frame_source {
-            FrameSource::View(link) => link.invalidate(),
+            FrameSource::Metal(frames) => {
+                frames.invalidate();
+                this.renderer.set_display_link_attached(false);
+            }
             FrameSource::DisplayLink(frame_source) => drop(frame_source.take()),
         }
         unsafe {
@@ -3124,14 +3118,6 @@ extern "C" fn window_did_change_occlusion_state(this: &AnyObject, _: Sel, _: *mu
             .occlusionState()
             .contains(NSWindowOcclusionState::Visible),
     ) {
-        if let FrameSource::View(frames) = &lock.frame_source {
-            let frames = frames.clone();
-            let native_view = lock.native_view.cast::<NSView>();
-            // AppKit may call back into the view while creating the link.
-            drop(lock);
-            rebuild_view_display_link(&frames, native_view);
-            lock = window_state.lock();
-        }
         lock.move_traffic_light();
         lock.start_display_link();
     } else {
@@ -3141,27 +3127,6 @@ extern "C" fn window_did_change_occlusion_state(this: &AnyObject, _: Sel, _: *mu
     // The only visibility source: AppKit posts this for covering, minimizing,
     // hiding, Space switches, and display sleep alike.
     report_visibility(&window_state);
-}
-
-/// Replaces the view's `CADisplayLink` when its window becomes visible.
-///
-/// Works around a macOS bug: when a display wakes or reconnects and keeps its
-/// `CGDirectDisplayID`, AppKit's view display link can stay bound to the display
-/// object macOS discarded, so it reports itself unpaused but never fires again.
-/// AppKit only rebinds the link when the window's display ID changes, which is
-/// why moving the window to another display revived it. macOS occludes windows
-/// while their display sleeps or reconnects and marks them visible once it is
-/// ready, so a link created then binds to the live display.
-fn rebuild_view_display_link(frames: &DisplayLinkFrames, native_view: NonNull<NSView>) {
-    frames.rebuild(|target, selector| {
-        // The window is visible, so its `GPUIView` is alive, and `DisplayLink`
-        // supplies a target implementing `selector`.
-        unsafe {
-            native_view
-                .as_ref()
-                .displayLinkWithTarget_selector(target, selector)
-        }
-    });
 }
 
 extern "C" fn window_did_resize(this: &AnyObject, _: Sel, _: *mut AnyObject) {
@@ -3287,7 +3252,7 @@ extern "C" fn window_did_change_screen(this: &AnyObject, _: Sel, _: *mut AnyObje
     if matches!(lock.frame_source, FrameSource::DisplayLink(_)) {
         lock.start_display_link();
     }
-    if let FrameSource::View(frames) = &lock.frame_source {
+    if let FrameSource::Metal(frames) = &lock.frame_source {
         crate::fast::frame_rate::follow_screen(frames, lock.native_window);
     }
     drop(lock);
@@ -3533,17 +3498,19 @@ extern "C" fn step(view: *mut c_void) {
     }
 }
 
-pub(crate) fn display_link_frame(window_state: &Rc<Mutex<MacWindowState>>) {
+fn metal_frame(window_state: &Rc<Mutex<MacWindowState>>, update: &CAMetalDisplayLinkUpdate) {
     let signal_at = PlatformFrameSignal::capture(scheduler::Instant::now);
     let mut lock = window_state.lock();
-    let FrameSource::View(frames) = &lock.frame_source else {
+    let FrameSource::Metal(frames) = &lock.frame_source else {
         return;
     };
     let frames = frames.clone();
     let Some(mut callback) = lock.request_frame_callback.take() else {
         return;
     };
+    lock.renderer.set_frame_drawable(Some(update.drawable()));
     drop(lock);
+    frames.record_tick(update.targetTimestamp());
     frames.begin_frame();
     crate::fast::scroll_input::frame(window_state);
     callback(RequestFrameOptions {
@@ -3551,35 +3518,34 @@ pub(crate) fn display_link_frame(window_state: &Rc<Mutex<MacWindowState>>) {
         signal_source: FrameRequestSource::NativeCallback,
         ..Default::default()
     });
-    window_state.lock().request_frame_callback = Some(callback);
-    frames.end_frame();
+    let mut lock = window_state.lock();
+    lock.request_frame_callback = Some(callback);
+    // A frame with nothing to draw leaves its drawable unused; releasing it
+    // returns it to the layer.
+    let used_drawable = lock.renderer.set_frame_drawable(None).is_none();
+    drop(lock);
+    frames.end_frame(used_drawable);
 }
 
-/// Draws immediately after a key press instead of waiting up to a full refresh
-/// for the next `CADisplayLink` tick, as long as GPUI has not already presented
-/// since the previous tick.
-fn draw_after_input(this: &AnyObject) {
+pub(crate) fn driver_frame(window_state: &Rc<Mutex<MacWindowState>>, frames: &Rc<MetalFrames>) {
     let signal_at = PlatformFrameSignal::capture(scheduler::Instant::now);
-    let window_state = unsafe { get_window_state(this) };
-    let mut lock = window_state.lock();
-    let FrameSource::View(view_link) = &lock.frame_source else {
+    let Some(mut callback) = window_state.lock().request_frame_callback.take() else {
         return;
     };
-    if !view_link.has_pending_wake() || !view_link.can_draw_early() {
-        return;
-    }
-    let view_link = view_link.clone();
-    let Some(mut callback) = lock.request_frame_callback.take() else {
-        return;
-    };
-    drop(lock);
-    view_link.clear_pending_wake();
+    frames.begin_frame();
+    crate::fast::scroll_input::frame(window_state);
     callback(RequestFrameOptions {
         signal_at,
         signal_source: FrameRequestSource::LocalSchedule,
         ..Default::default()
     });
     window_state.lock().request_frame_callback = Some(callback);
+    frames.end_frame(false);
+}
+
+fn draw_after_input(_this: &AnyObject) {
+    // CAMetalDisplayLink owns layer drawables exclusively; waking the link
+    // delivers the next frame on `needsUpdate:`.
 }
 
 extern "C" fn valid_attributes_for_marked_text(_: &AnyObject, _: Sel) -> *mut AnyObject {

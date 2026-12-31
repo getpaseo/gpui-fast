@@ -1,12 +1,20 @@
 use objc2::{
-    DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send,
+    AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send,
     rc::Retained,
-    runtime::{AnyObject, Sel},
+    runtime::{AnyClass, AnyObject, ProtocolObject, Sel},
     sel,
 };
-use objc2_foundation::{NSObject, NSObjectProtocol, NSRunLoop, NSRunLoopCommonModes};
-pub use objc2_quartz_core::CADisplayLink;
-use std::cell::{Cell, RefCell};
+use objc2_foundation::{
+    NSObject, NSObjectProtocol, NSProcessInfo, NSRunLoop, NSRunLoopCommonModes,
+};
+pub use objc2_quartz_core::{
+    CADisplayLink, CAFrameRateRange, CAMetalDisplayLink, CAMetalDisplayLinkDelegate,
+    CAMetalDisplayLinkUpdate, CAMetalLayer,
+};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+};
 
 struct DisplayLinkTargetIvars {
     callback: Box<dyn Fn()>,
@@ -289,6 +297,359 @@ impl DisplayLinkFrames {
     }
 }
 
+struct MetalDisplayLinkDelegateIvars {
+    callback: Rc<dyn Fn(&CAMetalDisplayLinkUpdate)>,
+}
+
+define_class!(
+    // SAFETY: `NSObject` has no subclassing requirements.
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = MetalDisplayLinkDelegateIvars]
+    struct MetalDisplayLinkDelegate;
+
+    unsafe impl NSObjectProtocol for MetalDisplayLinkDelegate {}
+
+    unsafe impl CAMetalDisplayLinkDelegate for MetalDisplayLinkDelegate {
+        #[unsafe(method(metalDisplayLink:needsUpdate:))]
+        fn needs_update(&self, _link: &CAMetalDisplayLink, update: &CAMetalDisplayLinkUpdate) {
+            // The callback may destroy its frame source, releasing our owner's retain.
+            let delegate = self.retain();
+            (delegate.ivars().callback)(update);
+        }
+    }
+);
+
+impl MetalDisplayLinkDelegate {
+    fn new(
+        main_thread: MainThreadMarker,
+        callback: Rc<dyn Fn(&CAMetalDisplayLinkUpdate)>,
+    ) -> Retained<Self> {
+        let this = Self::alloc(main_thread).set_ivars(MetalDisplayLinkDelegateIvars { callback });
+        // SAFETY: `NSObject`'s `init` is its designated initializer.
+        unsafe { msg_send![super(this), init] }
+    }
+}
+
+/// A main-run-loop source of Metal drawables on macOS 14+ and iOS/iPadOS 17+.
+///
+/// `CAMetalDisplayLink` hands out drawables ahead of vsync instead of calling
+/// synchronous `CAMetalLayer::nextDrawable()`, avoiding compositor-deadline
+/// stalls under variable DVFS states while keeping `preferredFrameLatency = 1.0`.
+pub struct MetalFrameSource {
+    link: Retained<CAMetalDisplayLink>,
+    // The link holds its delegate weakly.
+    _delegate: Retained<MetalDisplayLinkDelegate>,
+    _main_thread: MainThreadMarker,
+}
+
+impl MetalFrameSource {
+    /// Whether this system has `CAMetalDisplayLink` (macOS 14+, iOS/iPadOS 17+).
+    pub fn is_available() -> bool {
+        AnyClass::get(c"CAMetalDisplayLink").is_some()
+    }
+
+    /// Starts delivering updates for `layer`, or returns `None` where
+    /// `CAMetalDisplayLink` is unavailable.
+    pub fn new(
+        layer: &CAMetalLayer,
+        main_thread: MainThreadMarker,
+        callback: Rc<dyn Fn(&CAMetalDisplayLinkUpdate)>,
+        preferred_range: Option<CAFrameRateRange>,
+    ) -> Option<Self> {
+        if !Self::is_available() {
+            return None;
+        }
+        let delegate = MetalDisplayLinkDelegate::new(main_thread, callback);
+        let link = CAMetalDisplayLink::initWithMetalLayer(CAMetalDisplayLink::alloc(), layer);
+        link.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
+        link.setPreferredFrameLatency(1.0);
+        if let Some(range) = preferred_range {
+            link.setPreferredFrameRateRange(range);
+        }
+        // SAFETY: the retained marker confines the source to the main thread,
+        // and the main run loop outlives the source.
+        unsafe { link.addToRunLoop_forMode(&NSRunLoop::mainRunLoop(), NSRunLoopCommonModes) };
+        Some(Self {
+            link,
+            _delegate: delegate,
+            _main_thread: main_thread,
+        })
+    }
+
+    /// A paused link delivers no updates and acquires no drawables.
+    pub fn set_paused(&self, paused: bool) {
+        self.link.setPaused(paused);
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.link.isPaused()
+    }
+
+    pub fn set_preferred_frame_rate_range(&self, range: CAFrameRateRange) {
+        self.link.setPreferredFrameRateRange(range);
+    }
+}
+
+impl Drop for MetalFrameSource {
+    fn drop(&mut self) {
+        self.link.invalidate();
+    }
+}
+
+struct MetalFrameState {
+    demand: FrameDemand,
+    paused: Cell<bool>,
+    invalidated: Cell<bool>,
+    last_tick: Cell<(f64, f64)>,
+    last_wake_from_pause: Cell<f64>,
+    preferred_range: Cell<Option<CAFrameRateRange>>,
+}
+
+impl MetalFrameState {
+    fn new() -> Self {
+        Self {
+            demand: FrameDemand::default(),
+            paused: Cell::new(true),
+            invalidated: Cell::new(false),
+            last_tick: Cell::new((0.0, 0.0)),
+            last_wake_from_pause: Cell::new(0.0),
+            preferred_range: Cell::new(None),
+        }
+    }
+
+    fn attach(&self, now: f64) -> bool {
+        if self.invalidated.get() {
+            return false;
+        }
+        self.demand.active.set(true);
+        self.paused.set(false);
+        self.last_wake_from_pause.set(now);
+        true
+    }
+
+    fn detach(&self) {
+        self.demand.stop();
+        self.paused.set(true);
+    }
+
+    fn invalidate(&self) {
+        self.invalidated.set(true);
+        self.demand.stop();
+        self.paused.set(true);
+    }
+
+    /// Marks a frame requested and returns whether the link should be unpaused.
+    ///
+    /// Only updates `last_wake_from_pause` on the paused-to-unpaused transition
+    /// so repeated wakes against a silent unpaused link do not mask silence.
+    fn wake(&self, now: f64) -> bool {
+        if self.invalidated.get() || !self.demand.wake() {
+            return false;
+        }
+        if self.paused.replace(false) {
+            self.last_wake_from_pause.set(now);
+        }
+        true
+    }
+
+    fn did_present(&self) {
+        self.demand.presented.set(true);
+    }
+
+    fn begin_frame(&self) {
+        self.demand.begin_frame();
+    }
+
+    fn end_frame(&self, used_drawable: bool) -> bool {
+        if used_drawable {
+            self.demand.presented.set(true);
+        }
+        let pause = self.demand.should_pause_after_frame();
+        if pause {
+            self.paused.set(true);
+        }
+        pause
+    }
+
+    fn record_tick(&self, target: f64) {
+        let prev_target = self.last_tick.get().1;
+        let raw_dt = target - prev_target;
+        let fallback_fps = self
+            .preferred_range
+            .get()
+            .map_or(60.0_f64, |range| f64::from(range.preferred.max(1.0)));
+        let interval = if raw_dt > 0.002 && raw_dt < 0.05 {
+            raw_dt
+        } else {
+            1.0 / fallback_fps
+        };
+        self.last_tick.set((target - interval, target));
+    }
+
+    fn is_silent_since_resume(&self, now: f64, threshold: f64) -> bool {
+        let last_activity = self.last_tick.get().0.max(self.last_wake_from_pause.get());
+        now - last_activity > threshold
+    }
+
+    fn set_preferred_range(&self, range: CAFrameRateRange) {
+        self.preferred_range.set(Some(range));
+    }
+
+    fn debug_state(&self, has_source: bool) -> DisplayLinkDebugState {
+        DisplayLinkDebugState {
+            attached: has_source,
+            active: self.demand.active.get(),
+            paused: self.paused.get(),
+            woken: self.demand.woken.get(),
+        }
+    }
+}
+
+fn system_uptime() -> f64 {
+    NSProcessInfo::processInfo().systemUptime()
+}
+
+/// Demand-driven `CAMetalDisplayLink` frame state shared with GPUI's frame
+/// waker so waking a paused link never acquires a platform window lock.
+pub struct MetalFrames {
+    source: RefCell<Option<MetalFrameSource>>,
+    callback: Rc<dyn Fn(&CAMetalDisplayLinkUpdate)>,
+    main_thread: MainThreadMarker,
+    state: MetalFrameState,
+}
+
+impl MetalFrames {
+    pub fn is_available() -> bool {
+        MetalFrameSource::is_available()
+    }
+
+    pub fn new(
+        main_thread: MainThreadMarker,
+        callback: impl Fn(&CAMetalDisplayLinkUpdate) + 'static,
+    ) -> Self {
+        Self {
+            source: RefCell::new(None),
+            callback: Rc::new(callback),
+            main_thread,
+            state: MetalFrameState::new(),
+        }
+    }
+
+    /// Detaches any previous link and attaches a fresh `CAMetalDisplayLink` to
+    /// `layer` so occlusion, sleep/wake, and display reconnect always bind to
+    /// the live display.
+    pub fn attach(&self, layer: &CAMetalLayer) -> bool {
+        let previous = self.source.borrow_mut().take();
+        drop(previous);
+        if self.state.invalidated.get() {
+            return false;
+        }
+        let Some(source) = MetalFrameSource::new(
+            layer,
+            self.main_thread,
+            self.callback.clone(),
+            self.state.preferred_range.get(),
+        ) else {
+            self.state.detach();
+            return false;
+        };
+        if !self.state.attach(system_uptime()) {
+            return false;
+        }
+        source.set_paused(false);
+        *self.source.borrow_mut() = Some(source);
+        true
+    }
+
+    /// Stops frame demand and invalidates the underlying `CAMetalDisplayLink`.
+    pub fn detach(&self) {
+        self.state.detach();
+        let previous = self.source.borrow_mut().take();
+        drop(previous);
+    }
+
+    /// Invalidates the underlying `CAMetalDisplayLink` without clearing logical
+    /// active/paused demand so a background test driver can keep driving frames
+    /// through `CAMetalLayer::nextDrawable()`.
+    pub fn detach_keeping_active(&self) {
+        let previous = self.source.borrow_mut().take();
+        drop(previous);
+    }
+
+    /// Permanently tears down the frame state when its window is dropped.
+    pub fn invalidate(&self) {
+        self.state.invalidate();
+        let previous = self.source.borrow_mut().take();
+        drop(previous);
+    }
+
+    pub fn is_attached(&self) -> bool {
+        self.source
+            .try_borrow()
+            .is_ok_and(|source| source.is_some())
+    }
+
+    pub fn is_invalidated(&self) -> bool {
+        self.state.invalidated.get()
+    }
+
+    pub fn wake(&self) {
+        if self.state.wake(system_uptime())
+            && let Ok(source) = self.source.try_borrow()
+            && let Some(source) = source.as_ref()
+        {
+            source.set_paused(false);
+        }
+    }
+
+    pub fn did_present(&self) {
+        self.state.did_present();
+    }
+
+    pub fn begin_frame(&self) {
+        self.state.begin_frame();
+    }
+
+    /// Ends a tick, pausing the link if GPUI neither used a drawable nor asked
+    /// for another frame while it ran. Returns whether it paused.
+    pub fn end_frame(&self, used_drawable: bool) -> bool {
+        let pause = self.state.end_frame(used_drawable);
+        if pause
+            && let Ok(source) = self.source.try_borrow()
+            && let Some(source) = source.as_ref()
+        {
+            source.set_paused(true);
+        }
+        pause
+    }
+
+    pub fn record_tick(&self, target: f64) {
+        self.state.record_tick(target);
+    }
+
+    pub(crate) fn last_tick(&self) -> (f64, f64) {
+        self.state.last_tick.get()
+    }
+
+    pub(crate) fn is_silent_since_resume(&self, now: f64, threshold: f64) -> bool {
+        self.state.is_silent_since_resume(now, threshold)
+    }
+
+    pub(crate) fn set_preferred_frame_rate_range(&self, range: CAFrameRateRange) {
+        self.state.set_preferred_range(range);
+        if let Ok(source) = self.source.try_borrow()
+            && let Some(source) = source.as_ref()
+        {
+            source.set_preferred_frame_rate_range(range);
+        }
+    }
+
+    pub fn debug_state(&self) -> DisplayLinkDebugState {
+        self.state.debug_state(self.is_attached())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -366,5 +727,192 @@ mod tests {
             demand.can_draw_early(),
             "stopping resets the presented flag"
         );
+    }
+
+    #[test]
+    fn metal_frame_state_pause_and_wake_semantics() {
+        let state = MetalFrameState::new();
+        assert!(!state.wake(1.0), "inactive state ignores wakes");
+
+        assert!(state.attach(1.0));
+        assert!(!state.debug_state(true).paused);
+        assert!(state.debug_state(true).active);
+
+        state.begin_frame();
+        assert!(
+            !state.end_frame(true),
+            "a frame that consumed a drawable keeps the link running"
+        );
+        assert!(!state.debug_state(true).paused);
+
+        state.begin_frame();
+        state.did_present();
+        assert!(
+            !state.end_frame(false),
+            "a frame that reported presenting keeps the link running"
+        );
+
+        state.begin_frame();
+        assert!(state.wake(2.0));
+        assert!(
+            !state.end_frame(false),
+            "a wake during the tick keeps the link running"
+        );
+
+        state.wake(3.0);
+        state.begin_frame();
+        assert!(
+            state.end_frame(false),
+            "a wake before the tick was served by it and pauses when idle"
+        );
+        assert!(state.debug_state(true).paused);
+
+        assert!(state.wake(4.0), "waking while paused resumes the link");
+        assert!(!state.debug_state(true).paused);
+    }
+
+    #[test]
+    fn metal_frame_state_detach_reattach_and_invalidate() {
+        let state = MetalFrameState::new();
+        assert!(state.attach(10.0));
+        assert!(state.debug_state(true).attached);
+        assert!(state.debug_state(true).active);
+
+        state.detach();
+        assert!(!state.debug_state(false).active);
+        assert!(state.debug_state(false).paused);
+        assert!(!state.wake(10.5), "detached state ignores wakes");
+
+        assert!(
+            state.attach(11.0),
+            "detached state can re-attach after occlusion or sleep"
+        );
+        assert!(state.debug_state(true).active);
+        assert!(!state.debug_state(true).paused);
+
+        state.invalidate();
+        assert!(state.invalidated.get());
+        assert!(!state.debug_state(false).active);
+        assert!(!state.wake(12.0));
+        assert!(
+            !state.attach(12.0),
+            "invalidated state refuses to re-attach"
+        );
+    }
+
+    #[test]
+    fn metal_frame_state_record_tick_uses_dt_and_preferred_fallback() {
+        let state = MetalFrameState::new();
+        state.record_tick(10.0);
+        let (ts, target) = state.last_tick.get();
+        assert_eq!(target, 10.0);
+        assert!((target - ts - 1.0 / 60.0).abs() < 1e-9);
+
+        // Consecutive 120 Hz ticks use measured dt.
+        state.record_tick(10.0 + 1.0 / 120.0);
+        let (ts, target) = state.last_tick.get();
+        assert!((target - ts - 1.0 / 120.0).abs() < 1e-9);
+
+        // Setting a 120 Hz preferred range updates fallback after a long pause.
+        state.set_preferred_range(CAFrameRateRange {
+            minimum: 80.0,
+            maximum: 120.0,
+            preferred: 120.0,
+        });
+        state.record_tick(12.0);
+        let (ts, target) = state.last_tick.get();
+        assert!((target - ts - 1.0 / 120.0).abs() < 1e-9);
+
+        // Setting a 60 Hz preferred range updates fallback after a long pause.
+        state.set_preferred_range(CAFrameRateRange {
+            minimum: 60.0,
+            maximum: 60.0,
+            preferred: 60.0,
+        });
+        state.record_tick(14.0);
+        let (ts, target) = state.last_tick.get();
+        assert!((target - ts - 1.0 / 60.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn metal_frame_state_wake_does_not_mask_silent_unpaused_link() {
+        let state = MetalFrameState::new();
+        assert!(state.attach(1.0));
+        assert!(!state.is_silent_since_resume(1.05, 0.1));
+        assert!(state.is_silent_since_resume(1.15, 0.1));
+
+        // Repeated wakes while already unpaused must not reset the grace timer.
+        assert!(state.wake(1.14));
+        assert!(
+            state.is_silent_since_resume(1.15, 0.1),
+            "wake on an already-unpaused link must not hide silence"
+        );
+
+        // Transitioning from paused -> unpaused grants a fresh grace window.
+        state.begin_frame();
+        assert!(state.end_frame(false));
+        assert!(state.wake(2.0));
+        assert!(
+            !state.is_silent_since_resume(2.05, 0.1),
+            "resuming from pause gives the link time to deliver its first tick"
+        );
+        assert!(state.is_silent_since_resume(2.15, 0.1));
+    }
+
+    #[test]
+    fn metal_frame_state_preferred_range_updates_and_persists_on_reattach() {
+        let state = MetalFrameState::new();
+        assert!(state.preferred_range.get().is_none());
+
+        if let Some(range) = crate::fast::frame_rate::range_for_fps(120) {
+            state.set_preferred_range(range);
+        }
+        assert_eq!(
+            state
+                .preferred_range
+                .get()
+                .map(|r| (r.minimum, r.maximum, r.preferred)),
+            Some((80.0, 120.0, 120.0))
+        );
+
+        // Non-positive rates leave the saved range intact.
+        if let Some(range) = crate::fast::frame_rate::range_for_fps(0) {
+            state.set_preferred_range(range);
+        }
+        assert_eq!(
+            state.preferred_range.get().map(|r| r.preferred),
+            Some(120.0)
+        );
+
+        // Detach + re-attach keeps the preferred range.
+        assert!(state.attach(1.0));
+        state.detach();
+        assert!(state.attach(2.0));
+        assert_eq!(
+            state.preferred_range.get().map(|r| r.preferred),
+            Some(120.0)
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_renderer_draws_normally_after_its_display_link_is_invalidated() {
+        if !MetalFrameSource::is_available() {
+            return;
+        }
+        let mut renderer =
+            crate::metal_renderer::MetalRenderer::new(Default::default(), false, false).unwrap();
+        renderer.update_drawable_size(gpui::size(gpui::DevicePixels(64), gpui::DevicePixels(64)));
+        let layer = renderer.layer().expect("window renderer has a layer");
+        // The link is never added to a run loop: attaching it to the layer is
+        // the state under test.
+        let link = CAMetalDisplayLink::initWithMetalLayer(CAMetalDisplayLink::alloc(), layer);
+        renderer.set_display_link_attached(true);
+        // Must skip drawing safely instead of calling nextDrawable() while attached.
+        renderer.draw(&gpui::Scene::default());
+
+        link.invalidate();
+        renderer.set_display_link_attached(false);
+        renderer.draw(&gpui::Scene::default());
     }
 }
