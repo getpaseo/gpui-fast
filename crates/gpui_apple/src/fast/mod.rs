@@ -8,6 +8,8 @@
 //! call to it. The logic itself — data structures, algorithms, bookkeeping,
 //! tests — is written here, one file per topic.
 
+#[path = "../../../gpui/src/fast/atlas_pool.rs"]
+pub(crate) mod atlas_pool;
 #[path = "../../../gpui/src/fast/buffer_shrink.rs"]
 pub(crate) mod buffer_shrink;
 #[cfg(test)]
@@ -29,6 +31,7 @@ pub(crate) mod layer_budget;
 pub(crate) mod layers;
 #[cfg(test)]
 mod layers_pixel_tests;
+pub(crate) mod metal_atlas;
 pub(crate) mod path_textures;
 pub(crate) mod paths;
 pub(crate) mod rounded_clip;

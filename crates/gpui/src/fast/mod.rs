@@ -16,6 +16,8 @@
 
 pub(crate) mod a11y;
 pub(crate) mod arena;
+#[cfg(test)]
+mod atlas_pool;
 pub(crate) mod composition;
 #[cfg(any(test, feature = "test-support"))]
 pub(crate) mod cpu_render_support;
